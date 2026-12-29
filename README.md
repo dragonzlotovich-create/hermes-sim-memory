@@ -6,20 +6,20 @@ Hermes's built-in background reviewer and curator patch skills automatically, bu
 
 ## What It Does
 
-- **Structured SIM Store (`~/.hermes/plugin-data/sim-memory/sim.json`)**: Groups skill edits by recurring `root_cause`, recording `what`, touched `files`, `model`/`provider` provenance, pre-evaluation `predicted` fixes, and post-reuse `observed` outcomes (`pending` | `fixed` | `partial` | `missed` | `regressed`). Deterministic root-cause merging + alias tracking (`P2 -> P1`).
-- **`sim_memory` Tool** (`skills` toolset): Lets the agent (and optionally background review forks) `read`, `record`, `verify`, `merge`, `status`, and `unlock` SIM entries.
-- **`/sim` Slash Command**: Inspect and manage SIM directly from CLI / TUI / Desktop:
+- **Structured SIM Store (`~/.hermes/plugin-data/sim-memory/sim.json`)**: Groups skill edits by recurring `root_cause`, recording `what`, touched `files`, `model`/`provider` provenance (via `pre_api_request`), pre-evaluation `predicted` fixes, and post-reuse `observed` outcomes (`pending` | `fixed` | `partial` | `missed` | `regressed`) with `same_model_verified` tracking. Corrupt JSON is quarantined to `.corrupt-<timestamp>` instead of silently wiped.
+- **`sim_memory` Tool** (`skills` toolset): Lets the agent `read`, `record`, `verify`, `merge`, and check `status`. Self-unlock, `force`, and `model` spoofing are intentionally excluded from the LLM tool.
+- **`/sim` Slash Command** (human controls):
   - `/sim status` — aggregate counts, models seen, and loop-guarded skills
   - `/sim list [skill]` — list problems (optionally filtered by skill)
   - `/sim pending` — show attempts awaiting outcome verification
-  - `/sim show <P-id>` — full attempt history for a problem
-  - `/sim verify <P-id> <idx> <fixed|partial|missed|regressed> [notes]`
-  - `/sim merge <source-id> <target-id>`
-  - `/sim unlock <skill>` — acknowledge and reset a loop-guard block
-- **Anti-Loop Guard (`pre_tool_call`)**: Blocks blind `skill_manage` `patch`/`edit`/`write_file` calls when a skill hits `>= 3` consecutive `missed`/`regressed` attempts on the same root cause, or `>= 6` consecutive unverified `pending` patches.
-- **Auto-Capture Fallback (`post_tool_call`)**: If a skill is patched without an explicit `sim_memory(action="record")` call, logs a `pending` attempt automatically with the diff summary and active model.
-- **Reuse Tracking (`on_skill_lifecycle`)**: Marks `pending` attempts as `REUSED — READY TO VERIFY` when a patched skill is loaded again (`reuse_after_patch=True`).
-- **System Prompt Section (`sim-memory`)**: Reminds the agent to consult SIM before patching and surfaces pending verifications and guarded skills.
+  - `/sim show <P-id>` — full attempt history for a problem (shows `[same-model-verify]` when verified by the same model)
+  - `/sim verify <P-id> <idx> <fixed|partial|missed|regressed> [notes]` — manual human verification
+  - `/sim merge <source-id> <target-id>` — merge duplicate problems while preserving attempt IDs and merged root causes
+  - `/sim unlock <skill>` — human-only loop-guard unlock
+- **Model-Aware Anti-Loop Guard (`pre_tool_call`)**: Blocks `skill_manage` mutations (`patch`, `edit`, `write_file`, `remove_file`, `delete`) when the **current model** hits `>= 3` failed/regressed attempts on the same problem, or when a skill hits `>= 6` consecutive unverified `pending` patches. Switching to a different model is allowed to retry (CRSI).
+- **Auto-Capture Fallback (`post_tool_call`)**: If a skill is mutated without a prior `sim_memory(action="record")`, logs one `pending` attempt per skill per call (grouping multi-op batches and ignoring failed or `staged: true` approval writes).
+- **Cross-Session Reuse Guard (`on_skill_lifecycle`)**: Marks `pending` attempts as `REUSED — READY TO VERIFY` only when the skill is loaded in a **subsequent** session (preventing same-session `skill_view` self-certification).
+- **Static System Prompt Section (`sim-memory`)**: Cache-friendly reminder of the SIM workflow (mentions `tool_call` for Tool Search deferral).
 
 ## Installation
 
@@ -38,9 +38,9 @@ hermes plugins enable sim-memory --no-allow-tool-override
 
 Start a new Hermes session to load the `sim_memory` tool and system prompt section.
 
-## Optional: Allow Background Review Forks to Call `sim_memory`
+## Recommended: Allow Background Review Forks to Call `sim_memory`
 
-By default, background review forks still benefit from the `pre_tool_call` loop guard and `post_tool_call` auto-capture. To let the background reviewer call `sim_memory` directly, add it to `~/.hermes/config.yaml`:
+Because Hermes defers plugin tools behind Tool Search, background review forks exclude `sim_memory` from their whitelist unless explicitly granted in `~/.hermes/config.yaml`:
 
 ```yaml
 auxiliary:
@@ -51,14 +51,15 @@ auxiliary:
 
 ## Optional: Tune Guard Thresholds
 
-In `~/.hermes/config.yaml`:
+In `~/.hermes/config.yaml` (under `settings:` so `ctx.get_config()` resolves it):
 
 ```yaml
 plugins:
   entries:
     sim-memory:
-      max_consecutive_failures: 3
-      max_pending_unverified: 6
+      settings:
+        max_consecutive_failures: 3
+        max_pending_unverified: 6
 ```
 
 Set either value to `0` to disable that guard.

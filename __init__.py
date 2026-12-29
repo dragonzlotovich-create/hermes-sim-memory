@@ -2,12 +2,12 @@
 
 Brings the SIM pattern from arXiv:2611.18856 into Hermes's skill evolution loop:
 - `sim_memory` tool for reading, recording, verifying, and merging SIM entries.
-- `/sim` slash command for inspecting history, verifying outcomes, and unlocking guards.
-- `pre_tool_call` anti-loop guard on `skill_manage` mutations (blocks blind thrashing).
-- `post_tool_call` auto-capture fallback so skill patches never go unrecorded.
-- `on_skill_lifecycle` tracking to flag reused-after-patch attempts ready for verification.
-- Model provenance tracking via `pre_llm_call`, `post_llm_call`, and `pre_background_review`.
-- Frozen system prompt section reminding both the live agent and review forks to use SIM.
+- `/sim` slash command for human inspection, verification, and unlocking guards.
+- `pre_api_request` model/provider provenance tracking keyed by `(session_id, task_id)`.
+- `pre_tool_call` anti-loop guard on `skill_manage` mutations (model-aware CRSI).
+- `post_tool_call` auto-capture fallback (batch-grouped, ignores failed/staged ops).
+- `on_skill_lifecycle` cross-session reuse tracking to flag attempts ready for verification.
+- Static system prompt section (cache-friendly, never goes stale mid-session).
 """
 
 from __future__ import annotations
@@ -16,29 +16,36 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Mapping, Optional
+from collections import OrderedDict
+from typing import Any, Callable, Mapping, Optional
 
-from .store import FAILURE_OUTCOMES, SimStore, VALID_OBSERVED
+from .store import SimStore, VALID_OBSERVED
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 _DEFAULT_MAX_PENDING_UNVERIFIED = 6
-_RECORD_DEDUP_TTL_SECONDS = 120.0
-_MAX_SESSION_CACHE = 256
+_RECORD_DEDUP_TTL_SECONDS = 900.0
+_MAX_SESSION_CACHE = 512
 
-_MUTATING_SKILL_ACTIONS = frozenset({"patch", "edit", "write_file", "create"})
-_GUARDED_SKILL_ACTIONS = frozenset({"patch", "edit", "write_file"})
+_MUTATING_SKILL_ACTIONS = frozenset({"patch", "edit", "write_file", "create", "remove_file", "delete"})
+_GUARDED_SKILL_ACTIONS = frozenset({"patch", "edit", "write_file", "remove_file", "delete"})
+
+_STATIC_PROMPT_SECTION = """### Self-Improvement Memory (SIM) for Skills
+Before mutating any skill with `skill_manage` (use `tool_call(name="sim_memory", ...)` if deferred behind Tool Search):
+1. Call `sim_memory(action="read", skill="<name>")` to inspect prior root causes, edits, models, and observed outcomes.
+2. Call `sim_memory(action="record", skill="<name>", root_cause="..." or problem_id="P...", what="...", predicted="...")` **BEFORE** calling `skill_manage`.
+3. When reusing a previously patched skill in a new session, close the loop with `sim_memory(action="verify", problem_id="P...", observed="fixed|partial|missed|regressed", outcome_notes="...")`.
+4. Never repeat an edit that already failed on the same model without new evidence; reassess inherited fixes when switching models."""
 
 _state_lock = threading.Lock()
-# session_id -> (model, provider)
-_session_models: dict[str, tuple[str, str]] = {}
-# thread_id -> (model, provider) for forks/subagents that omit session_id
-_thread_models: dict[int, tuple[str, str]] = {}
+# LRU: (session_id, task_id) -> (model, provider)
+_model_cache: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
 # (session_id, skill) -> list of monotonic expiry timestamps (consumed 1-for-1 on post_tool_call)
 _recent_explicit_records: dict[tuple[str, str], list[float]] = {}
-# Active runtime config captured at register(ctx)
+# Active runtime config / get_config getter captured at register(ctx)
 _plugin_cfg: dict[str, Any] = {}
+_get_config_fn: Optional[Callable[[str, Any], Any]] = None
 
 
 def _get_store() -> SimStore:
@@ -47,63 +54,74 @@ def _get_store() -> SimStore:
 
 
 def _int_cfg(key: str, default: int) -> int:
-    val = _plugin_cfg.get(key, default)
+    val = _plugin_cfg.get(key)
+    if val is None and _get_config_fn is not None:
+        try:
+            val = _get_config_fn(key, default)
+        except Exception:
+            val = default
+    if val is None:
+        return default
     try:
         return int(val)
     except (TypeError, ValueError):
         return default
 
 
-def _remember_session_model(session_id: str, model: Optional[str], provider: Optional[str] = None) -> None:
+def _remember_model(session_id: str, task_id: str, model: Optional[str], provider: Optional[str] = None) -> None:
     if not model:
         return
+    clean_sid = (session_id or "").strip()
+    clean_tid = (task_id or "").strip()
+    if not clean_sid and not clean_tid:
+        return
     entry = (str(model), str(provider or ""))
-    tid = threading.get_ident()
     with _state_lock:
-        if len(_thread_models) >= _MAX_SESSION_CACHE and tid not in _thread_models:
-            _thread_models.pop(next(iter(_thread_models)), None)
-        _thread_models[tid] = entry
-        if session_id:
-            if len(_session_models) >= _MAX_SESSION_CACHE and session_id not in _session_models:
-                _session_models.pop(next(iter(_session_models)), None)
-            _session_models[session_id] = entry
+        for key in ((clean_sid, clean_tid), (clean_sid, "")) if (clean_sid and clean_tid) else ((clean_sid, clean_tid),):
+            _model_cache[key] = entry
+            _model_cache.move_to_end(key)
+            while len(_model_cache) > _MAX_SESSION_CACHE:
+                _model_cache.popitem(last=False)
 
 
-def _lookup_session_model(session_id: str) -> tuple[str, str]:
-    """Return exact (model, provider) for this session or thread; never guess from another session."""
-    tid = threading.get_ident()
+def _lookup_model(session_id: str, task_id: str = "") -> tuple[str, str]:
+    """Return exact (model, provider) for `(session_id, task_id)` or `(session_id, "")`; never guess."""
+    clean_sid = (session_id or "").strip()
+    clean_tid = (task_id or "").strip()
     with _state_lock:
-        if session_id and session_id in _session_models:
-            return _session_models[session_id]
-        if tid in _thread_models:
-            return _thread_models[tid]
+        for key in ((clean_sid, clean_tid), (clean_sid, "")) if clean_sid else ((("", clean_tid),) if clean_tid else ()):
+            if key in _model_cache:
+                _model_cache.move_to_end(key)
+                return _model_cache[key]
     return ("unknown", "")
 
 
 def _mark_explicit_record(session_id: str, skill: str) -> None:
+    clean_sid = (session_id or "").strip()
     expires = time.monotonic() + _RECORD_DEDUP_TTL_SECONDS
     with _state_lock:
-        bucket = _recent_explicit_records.setdefault((session_id or "", skill), [])
+        bucket = _recent_explicit_records.setdefault((clean_sid, skill), [])
         bucket.append(expires)
 
 
 def _consume_explicit_record(session_id: str, skill: str) -> bool:
-    """Consume one pending explicit record token (1-for-1 with the next skill_manage op)."""
+    """Consume one pending explicit record token for this exact `(session_id, skill)`."""
+    clean_sid = (session_id or "").strip()
     now = time.monotonic()
     with _state_lock:
-        for key in ((session_id or "", skill), ("", skill)):
-            bucket = _recent_explicit_records.get(key)
-            if not bucket:
-                continue
-            live = [exp for exp in bucket if exp >= now]
+        key = (clean_sid, skill)
+        bucket = _recent_explicit_records.get(key)
+        if not bucket:
+            return False
+        live = [exp for exp in bucket if exp >= now]
+        if live:
+            live.pop(0)
             if live:
-                live.pop(0)
-                if live:
-                    _recent_explicit_records[key] = live
-                else:
-                    _recent_explicit_records.pop(key, None)
-                return True
-            _recent_explicit_records.pop(key, None)
+                _recent_explicit_records[key] = live
+            else:
+                _recent_explicit_records.pop(key, None)
+            return True
+        _recent_explicit_records.pop(key, None)
     return False
 
 
@@ -140,12 +158,18 @@ def _summarize_op(op: Mapping[str, Any]) -> tuple[str, list[str]]:
     file_path = str(raw.get("file_path") or "SKILL.md").strip()
     files = [file_path] if file_path else ["SKILL.md"]
     if action == "patch":
+        if raw.get("content") and not raw.get("old_string"):
+            return f"Auto-captured full SKILL.md rewrite ({file_path})", files
         old_s = str(raw.get("old_string") or "").strip().replace("\n", " ")[:80]
         new_s = str(raw.get("new_string") or "").strip().replace("\n", " ")[:80]
         if old_s or new_s:
             return f"Auto-captured patch on {file_path}: '{old_s}' -> '{new_s}'", files
     elif action == "write_file":
         return f"Auto-captured write_file on {file_path}", files
+    elif action == "remove_file":
+        return f"Auto-captured remove_file on {file_path}", files
+    elif action == "delete":
+        return "Auto-captured skill deletion", files
     elif action == "edit":
         return f"Auto-captured full edit of {file_path}", files
     elif action == "create":
@@ -153,45 +177,45 @@ def _summarize_op(op: Mapping[str, Any]) -> tuple[str, list[str]]:
     return f"Auto-captured {action} on {file_path}", files
 
 
+def _parse_tool_result(result: Any) -> Optional[dict[str, Any]]:
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, str):
+        text = result.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                return None
+    return None
+
+
 # --- Hooks -------------------------------------------------------------------
 
-def _on_pre_llm_call(session_id: str = "", model: Optional[str] = None,
-                     provider: Optional[str] = None, **_: Any) -> None:
-    try:
-        _remember_session_model(session_id, model, provider)
-    except Exception:
-        logger.debug("sim-memory pre_llm_call failed", exc_info=True)
-
-
-def _on_post_llm_call(session_id: str = "", model: Optional[str] = None,
-                      provider: Optional[str] = None, **_: Any) -> None:
-    try:
-        _remember_session_model(session_id, model, provider)
-    except Exception:
-        logger.debug("sim-memory post_llm_call failed", exc_info=True)
-
-
-def _on_pre_background_review(
+def _on_pre_api_request(
     session_id: str = "",
+    task_id: str = "",
     model: Optional[str] = None,
     provider: Optional[str] = None,
-    parent_model: Optional[str] = None,
-    parent_provider: Optional[str] = None,
     **_: Any,
 ) -> None:
+    """Capture exact (model, provider) on every LLM API request (turns, /refine, forks, failovers)."""
     try:
-        _remember_session_model(session_id, model or parent_model, provider or parent_provider)
+        _remember_model(session_id, task_id, model, provider)
     except Exception:
-        logger.debug("sim-memory pre_background_review failed", exc_info=True)
+        logger.debug("sim-memory pre_api_request failed", exc_info=True)
 
 
 def _on_pre_tool_call(
     tool_name: str = "",
     args: Optional[dict[str, Any]] = None,
     session_id: str = "",
+    task_id: str = "",
     **_: Any,
 ) -> Optional[dict[str, str]]:
-    """Anti-loop gate before `skill_manage` mutations (fail-open on internal errors)."""
+    """Model-aware anti-loop gate before `skill_manage` mutations (fail-open on internal errors)."""
     if tool_name != "skill_manage":
         return None
     try:
@@ -199,16 +223,20 @@ def _on_pre_tool_call(
         if not ops:
             return None
         store = _get_store()
+        current_model, _ = _lookup_model(session_id, task_id)
         max_fail = _int_cfg("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES)
         max_pend = _int_cfg("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED)
+        seen_skills: set[str] = set()
         for op in ops:
             if op["action"] not in _GUARDED_SKILL_ACTIONS:
                 continue
             skill = _canonical_skill_name(op["name"])
-            if not skill:
+            if not skill or skill in seen_skills:
                 continue
+            seen_skills.add(skill)
             blk = store.check_churn_guard(
                 skill,
+                current_model=current_model,
                 max_consecutive_failures=max_fail,
                 max_pending_unverified=max_pend,
             )
@@ -220,9 +248,9 @@ def _on_pre_tool_call(
                     "message": (
                         f"SIM loop guard blocked {op['action']} on skill '{skill}': "
                         f"problem {blk['problem_id']} ({blk['root_cause']!r}) already has "
-                        f"{blk['count']} consecutive failed/regressed attempts (limit {blk['limit']}). "
-                        f"Call sim_memory(action='read', skill='{skill}') to review prior failures, "
-                        f"change strategy, or ask the user to run `/sim unlock {skill}`."
+                        f"{blk['count']} failed/regressed attempts on model '{blk['model']}' (limit {blk['limit']}). "
+                        f"Inspect sim_memory(action='read', skill='{skill}'), switch strategy/model, "
+                        f"or ask the user to run `/sim unlock {skill}`."
                     ),
                 }
             return {
@@ -230,8 +258,8 @@ def _on_pre_tool_call(
                 "message": (
                     f"SIM loop guard blocked {op['action']} on skill '{skill}': "
                     f"{blk['count']} consecutive unverified pending patches (limit {blk['limit']}). "
-                    f"Verify earlier attempts with sim_memory(action='verify', ...) or ask the user "
-                    f"to run `/sim unlock {skill}` before patching again."
+                    f"Verify earlier attempts with sim_memory(action='verify', ...) after reuse, "
+                    f"or ask the user to run `/sim unlock {skill}`."
                 ),
             }
     except Exception:
@@ -245,40 +273,65 @@ def _on_post_tool_call(
     result: Any = None,
     status: str = "",
     session_id: str = "",
-    model: Optional[str] = None,
-    provider: Optional[str] = None,
+    task_id: str = "",
     **_: Any,
 ) -> None:
     """Auto-capture skill_manage edits that bypassed explicit `sim_memory(action='record')`."""
     if tool_name != "skill_manage":
         return
     try:
-        if status and str(status).lower() in {"error", "blocked", "cancelled", "denied"}:
-            return
-        if isinstance(result, str) and '"success": false' in result.lower():
-            return
         ops = _extract_skill_ops(args)
         if not ops:
             return
-        store = _get_store()
-        if model:
-            resolved_model, resolved_provider = str(model), str(provider or "")
-        else:
-            resolved_model, resolved_provider = _lookup_session_model(session_id)
+
+        # Check failure or staged-for-approval outcomes via parsed JSON.
+        parsed = _parse_tool_result(result)
+        failed = bool(status and str(status).lower() in {"error", "blocked", "cancelled"})
+        if parsed is not None:
+            if parsed.get("success") is False or (parsed.get("error") and not parsed.get("success")):
+                failed = True
+            if parsed.get("staged") is True:
+                return  # Not applied yet; do not record or consume tokens.
+        if failed:
+            # Drop any explicit record token prepared for this failed call so it cannot swallow a later edit.
+            for op in ops:
+                sk = _canonical_skill_name(op["name"])
+                if sk:
+                    _consume_explicit_record(session_id, sk)
+            return
+
+        # Group batch operations per skill so a multi-op edit counts as ONE attempt per skill.
+        by_skill: dict[str, list[dict[str, Any]]] = {}
         for op in ops:
             if op["action"] not in _MUTATING_SKILL_ACTIONS:
                 continue
             skill = _canonical_skill_name(op["name"])
-            if not skill or _consume_explicit_record(session_id, skill):
+            if skill:
+                by_skill.setdefault(skill, []).append(op)
+        if not by_skill:
+            return
+
+        store = _get_store()
+        resolved_model, resolved_provider = _lookup_model(session_id, task_id)
+        for skill, skill_ops in by_skill.items():
+            if _consume_explicit_record(session_id, skill):
                 continue
-            what, files = _summarize_op(op)
+            summaries: list[str] = []
+            files: list[str] = []
+            for op in skill_ops:
+                s, f_list = _summarize_op(op)
+                summaries.append(s)
+                for f in f_list:
+                    if f not in files:
+                        files.append(f)
+            what = summaries[0] if len(summaries) == 1 else f"Auto-captured {len(summaries)}-op batch: " + "; ".join(summaries[:3])
             store.record_attempt(
                 skill=skill,
                 root_cause=f"Unclassified maintenance on {skill}",
                 what=what,
                 files=files,
                 predicted="Unspecified (auto-captured; verify on next skill reuse)",
-                action=op["action"],
+                action=skill_ops[0]["action"],
                 model=resolved_model,
                 provider=resolved_provider,
                 session_id=session_id,
@@ -291,26 +344,27 @@ def _on_post_tool_call(
 def _on_skill_lifecycle(
     action: str = "",
     skill_name: str = "",
-    reuse_after_patch: Optional[bool] = None,
     session_id: str = "",
     **_: Any,
 ) -> None:
-    """Mark pending SIM attempts as exercised when a patched skill is loaded again."""
+    """Mark pending SIM attempts as exercised when a patched skill is loaded in a subsequent session."""
     try:
-        if action == "loaded" and reuse_after_patch and skill_name:
+        if action == "loaded" and skill_name:
             _get_store().mark_skill_reused(_canonical_skill_name(skill_name), session_id=session_id)
     except Exception:
         logger.debug("sim-memory on_skill_lifecycle failed", exc_info=True)
 
 
-def _on_session_end(session_id: str = "", **_: Any) -> None:
-    tid = threading.get_ident()
+def _on_session_finalize(session_id: str = "", **_: Any) -> None:
+    """Clean up per-session ephemeral caches only when the session truly finalizes (not per-turn)."""
+    clean_sid = (session_id or "").strip()
+    if not clean_sid:
+        return
     with _state_lock:
-        _thread_models.pop(tid, None)
-        if session_id:
-            _session_models.pop(session_id, None)
-            for key in [k for k in _recent_explicit_records if k[0] == session_id]:
-                _recent_explicit_records.pop(key, None)
+        for key in [k for k in _model_cache if k[0] == clean_sid]:
+            _model_cache.pop(key, None)
+        for key in [k for k in _recent_explicit_records if k[0] == clean_sid]:
+            _recent_explicit_records.pop(key, None)
 
 
 # --- Tool (`sim_memory`) -----------------------------------------------------
@@ -320,24 +374,24 @@ _SIM_TOOL_SCHEMA: dict[str, Any] = {
     "description": (
         "Read and update Self-Improvement Memory (SIM) for Hermes skills. "
         "Tracks recurring root causes, edit rationale, model provenance, predicted fixes, "
-        "and observed outcomes across sessions and model switches."
+        "and observed outcomes across sessions and model switches. "
+        "Loop-guard unlocks and manual overrides are human-only via `/sim`."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["read", "record", "verify", "merge", "status", "unlock"],
+                "enum": ["read", "record", "verify", "merge", "status"],
                 "description": (
                     "read: inspect SIM entries (filter by skill/problem_id/pending_only); "
-                    "record: log a skill edit with root_cause (or problem_id), what, and predicted outcome; "
-                    "verify: set observed outcome (fixed|partial|missed|regressed) on a pending attempt; "
+                    "record: log a skill edit with root_cause (or problem_id), what, and predicted outcome BEFORE calling skill_manage; "
+                    "verify: set observed outcome (fixed|partial|missed|regressed) on a pending attempt after reuse; "
                     "merge: merge duplicate problem source_id into target_id; "
-                    "status: aggregate counts and guarded skills; "
-                    "unlock: clear a loop-guard block for a skill."
+                    "status: aggregate counts and guarded skills."
                 ),
             },
-            "skill": {"type": "string", "description": "Skill name (for read/record/unlock)."},
+            "skill": {"type": "string", "description": "Skill name (for read/record/verify)."},
             "problem_id": {"type": "string", "description": "Existing problem ID such as P1 (for read/record/verify)."},
             "root_cause": {"type": "string", "description": "Root-cause hypothesis (for record when opening/matching a problem)."},
             "what": {"type": "string", "description": "Concise description of the edit and rationale (for record)."},
@@ -347,7 +401,7 @@ _SIM_TOOL_SCHEMA: dict[str, Any] = {
                 "items": {"type": "string"},
                 "description": "Relative files touched inside the skill directory (optional, for record).",
             },
-            "edit_action": {"type": "string", "description": "patch | edit | write_file | create (optional, for record)."},
+            "edit_action": {"type": "string", "description": "patch | edit | write_file | create | remove_file (optional, for record)."},
             "attempt_idx": {"type": "integer", "description": "1-based attempt index on problem_id (optional, for verify)."},
             "observed": {
                 "type": "string",
@@ -358,54 +412,47 @@ _SIM_TOOL_SCHEMA: dict[str, Any] = {
             "source_id": {"type": "string", "description": "Duplicate problem ID to merge from (for merge)."},
             "target_id": {"type": "string", "description": "Canonical problem ID to merge into (for merge)."},
             "pending_only": {"type": "boolean", "description": "Only return pending attempts (for read)."},
-            "model": {"type": "string", "description": "Override model name (auto-detected if omitted)."},
-            "force": {"type": "boolean", "description": "Allow same-session verification without reuse (for verify)."},
-            "reason": {"type": "string", "description": "Reason for unlocking a guarded skill (for unlock)."},
         },
         "required": ["action"],
     },
 }
 
 
-def _handle_sim_tool(args: dict[str, Any], **kwargs: Any) -> str:
+def _handle_sim_tool(args: Optional[dict[str, Any]], **kwargs: Any) -> str:
+    safe_args = args if isinstance(args, dict) else {}
     store = _get_store()
-    action = str((args or {}).get("action") or "").strip().lower()
-    session_id = str(kwargs.get("session_id") or args.get("session_id") or "")
-    detected_model, detected_provider = _lookup_session_model(session_id)
-    model = str(args.get("model") or detected_model or "unknown")
+    action = str(safe_args.get("action") or "").strip().lower()
+    session_id = str(kwargs.get("session_id") or "")
+    task_id = str(kwargs.get("task_id") or "")
+    detected_model, detected_provider = _lookup_model(session_id, task_id)
 
     try:
         if action == "status":
-            stats = store.summary()
             max_fail = _int_cfg("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES)
             max_pend = _int_cfg("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED)
-            guarded = [
-                blk
-                for sk in stats["skills"]
-                if (blk := store.check_churn_guard(sk, max_consecutive_failures=max_fail, max_pending_unverified=max_pend))
-            ]
-            return json.dumps({"success": True, **stats, "guarded": guarded}, ensure_ascii=False)
+            stats = store.summary(max_consecutive_failures=max_fail, max_pending_unverified=max_pend)
+            return json.dumps({"success": True, **stats}, ensure_ascii=False)
 
         if action == "read":
-            skill = _canonical_skill_name(str(args.get("skill") or "")) or None
+            skill = _canonical_skill_name(str(safe_args.get("skill") or "")) or None
             entries = store.query(
                 skill=skill,
-                problem_id=args.get("problem_id"),
-                pending_only=bool(args.get("pending_only", False)),
+                problem_id=safe_args.get("problem_id"),
+                pending_only=bool(safe_args.get("pending_only", False)),
             )
             return json.dumps({"success": True, "count": len(entries), "problems": entries}, ensure_ascii=False)
 
         if action == "record":
-            skill = _canonical_skill_name(str(args.get("skill") or ""))
+            skill = _canonical_skill_name(str(safe_args.get("skill") or ""))
             res = store.record_attempt(
                 skill=skill,
-                what=str(args.get("what") or ""),
-                predicted=str(args.get("predicted") or ""),
-                root_cause=args.get("root_cause"),
-                problem_id=args.get("problem_id"),
-                action=str(args.get("edit_action") or "patch"),
-                files=args.get("files") if isinstance(args.get("files"), list) else None,
-                model=model,
+                what=str(safe_args.get("what") or ""),
+                predicted=str(safe_args.get("predicted") or ""),
+                root_cause=safe_args.get("root_cause"),
+                problem_id=safe_args.get("problem_id"),
+                action=str(safe_args.get("edit_action") or "patch"),
+                files=safe_args.get("files") if isinstance(safe_args.get("files"), list) else None,
+                model=detected_model,
                 provider=detected_provider,
                 session_id=session_id,
                 auto_captured=False,
@@ -414,27 +461,26 @@ def _handle_sim_tool(args: dict[str, Any], **kwargs: Any) -> str:
             return json.dumps({"success": True, **res}, ensure_ascii=False)
 
         if action == "verify":
+            skill = _canonical_skill_name(str(safe_args.get("skill") or "")) or None
             res = store.verify_attempt(
-                problem_id=str(args.get("problem_id") or ""),
-                attempt_idx=args.get("attempt_idx"),
-                observed=str(args.get("observed") or ""),
-                outcome_notes=str(args.get("outcome_notes") or ""),
-                model=model,
+                problem_id=str(safe_args.get("problem_id") or ""),
+                attempt_idx=safe_args.get("attempt_idx"),
+                observed=str(safe_args.get("observed") or ""),
+                outcome_notes=str(safe_args.get("outcome_notes") or ""),
+                model=detected_model,
+                provider=detected_provider,
                 session_id=session_id,
-                force=bool(args.get("force", False)),
+                skill=skill,
+                force=False,
+                manual=False,
             )
             return json.dumps({"success": True, **res}, ensure_ascii=False)
 
         if action == "merge":
             res = store.merge_problems(
-                source_id=str(args.get("source_id") or ""),
-                target_id=str(args.get("target_id") or ""),
+                source_id=str(safe_args.get("source_id") or ""),
+                target_id=str(safe_args.get("target_id") or ""),
             )
-            return json.dumps({"success": True, **res}, ensure_ascii=False)
-
-        if action == "unlock":
-            skill = _canonical_skill_name(str(args.get("skill") or ""))
-            res = store.unlock_skill(skill, reason=str(args.get("reason") or "tool unlock"))
             return json.dumps({"success": True, **res}, ensure_ascii=False)
 
         return json.dumps({"success": False, "error": f"Unknown action: {action!r}"}, ensure_ascii=False)
@@ -449,9 +495,9 @@ _HELP_TEXT = """Usage: /sim <subcommand>
   list [skill]                              List problems (optionally filtered by skill)
   pending                                   Show attempts awaiting observed outcome verification
   show <P-id>                               Show full attempt history for a problem
-  verify <P-id> <idx> <status> [notes...]   Set observed outcome (fixed|partial|missed|regressed)
+  verify <P-id> <idx> <status> [notes...]   Manually set observed outcome (fixed|partial|missed|regressed)
   merge <source-id> <target-id>             Merge duplicate problem into canonical ID
-  unlock <skill>                            Clear loop-guard block for a skill
+  unlock <skill>                            Clear loop-guard block for a skill (human-only)
 """
 
 
@@ -477,24 +523,19 @@ def _handle_slash(raw_args: str, **kwargs: Any) -> str:
 
     try:
         if sub == "status":
-            stats = store.summary()
             max_fail = _int_cfg("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES)
             max_pend = _int_cfg("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED)
+            stats = store.summary(max_consecutive_failures=max_fail, max_pending_unverified=max_pend)
             lines = [
                 f"[sim-memory] Problems: {stats['problems']} | Attempts: {stats['attempts']} "
-                f"(fixed={stats['fixed']}, failed={stats['failed']}, pending={stats['pending']}, "
-                f"reused_pending={stats['reused_pending']})",
+                f"(fixed={stats['fixed']}, partial={stats['partial']}, failed={stats['failed']}, "
+                f"pending={stats['pending']}, reused_pending={stats['reused_pending']})",
                 f"  Store: {store.store_path}",
                 f"  Models: {', '.join(stats['models']) or 'none'}",
             ]
-            guarded = [
-                blk
-                for sk in stats["skills"]
-                if (blk := store.check_churn_guard(sk, max_consecutive_failures=max_fail, max_pending_unverified=max_pend))
-            ]
-            if guarded:
+            if stats["guarded"]:
                 lines.append("  Loop-guarded:")
-                for blk in guarded:
+                for blk in stats["guarded"]:
                     lines.append(f"    - {blk['skill']}: {blk['reason']} ({blk['count']}/{blk['limit']})")
             return "\n".join(lines)
 
@@ -522,7 +563,7 @@ def _handle_slash(raw_args: str, **kwargs: Any) -> str:
         if sub == "show":
             if len(argv) < 2:
                 return "Usage: /sim show <P-id>"
-            entries = store.query(problem_id=argv[1])
+            entries = store.query(problem_id=argv[1], max_attempts=0)
             if not entries:
                 return f"[sim-memory] Problem not found: {argv[1]}"
             prob = entries[0]
@@ -534,8 +575,9 @@ def _handle_slash(raw_args: str, **kwargs: Any) -> str:
                 reused = " (reused)" if att.get("reused_after_patch") else ""
                 auto = " [auto]" if att.get("auto_captured") else ""
                 same_m = " [same-model-verify]" if att.get("same_model_verified") else ""
+                prov = f"/{att['provider']}" if att.get("provider") else ""
                 lines.append(
-                    f"  #{att['idx']} [{att['ts']}] {att['skill']} ({att['action']}, model={att['model']}){auto}: "
+                    f"  #{att['idx']} [{att['ts']}] {att['skill']} ({att['action']}, model={att['model']}{prov}){auto}: "
                     f"observed={att['observed']}{reused}{same_m}"
                 )
                 lines.append(f"      what: {att['what']}")
@@ -553,7 +595,13 @@ def _handle_slash(raw_args: str, **kwargs: Any) -> str:
             if obs not in VALID_OBSERVED or obs == "pending":
                 return f"Invalid status {obs!r}. Use one of: fixed, partial, missed, regressed."
             notes = " ".join(argv[4:]) if len(argv) > 4 else ""
-            res = store.verify_attempt(problem_id=pid, attempt_idx=idx, observed=obs, outcome_notes=notes, model="manual")
+            res = store.verify_attempt(
+                problem_id=pid,
+                attempt_idx=idx,
+                observed=obs,
+                outcome_notes=notes,
+                manual=True,
+            )
             return f"[sim-memory] Verified {res['problem_id']}#{res['attempt']['idx']} -> {obs}."
 
         if sub == "merge":
@@ -574,28 +622,11 @@ def _handle_slash(raw_args: str, **kwargs: Any) -> str:
         return f"[sim-memory] Error: {exc}"
 
 
-def _render_prompt_section(_session_info: Mapping[str, Any]) -> str:
-    try:
-        return _get_store().format_prompt_section(
-            max_consecutive_failures=_int_cfg("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES),
-            max_pending_unverified=_int_cfg("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED),
-        )
-    except Exception:
-        logger.debug("sim-memory system prompt section render failed", exc_info=True)
-        return ""
-
-
 def register(ctx: Any) -> None:
-    """Register SIM hooks, `sim_memory` tool, `/sim` command, and prompt section."""
+    """Register SIM hooks, `sim_memory` tool, `/sim` command, and static prompt section."""
+    global _get_config_fn
     _plugin_cfg.clear()
-    for key, default in (
-        ("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES),
-        ("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED),
-    ):
-        try:
-            _plugin_cfg[key] = ctx.get_config(key, default)
-        except Exception:
-            _plugin_cfg[key] = default
+    _get_config_fn = getattr(ctx, "get_config", None)
 
     ctx.register_tool(
         name="sim_memory",
@@ -612,14 +643,12 @@ def register(ctx: Any) -> None:
     )
     ctx.register_system_prompt_section(
         "sim-memory",
-        _render_prompt_section,
+        _STATIC_PROMPT_SECTION,
         position="after_memory",
-        max_chars=2500,
+        max_chars=1200,
     )
-    ctx.register_hook("pre_llm_call", _on_pre_llm_call)
-    ctx.register_hook("post_llm_call", _on_post_llm_call)
-    ctx.register_hook("pre_background_review", _on_pre_background_review)
+    ctx.register_hook("pre_api_request", _on_pre_api_request)
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
     ctx.register_hook("post_tool_call", _on_post_tool_call)
     ctx.register_hook("on_skill_lifecycle", _on_skill_lifecycle)
-    ctx.register_hook("on_session_end", _on_session_end)
+    ctx.register_hook("on_session_finalize", _on_session_finalize)
