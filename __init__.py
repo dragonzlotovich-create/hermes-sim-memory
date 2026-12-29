@@ -23,8 +23,8 @@ from .store import FAILURE_OUTCOMES, SimStore, VALID_OBSERVED
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
-_DEFAULT_MAX_PENDING_UNVERIFIED = 4
-_RECORD_DEDUP_WINDOW_SECONDS = 300.0
+_DEFAULT_MAX_PENDING_UNVERIFIED = 6
+_RECORD_DEDUP_TTL_SECONDS = 120.0
 _MAX_SESSION_CACHE = 256
 
 _MUTATING_SKILL_ACTIONS = frozenset({"patch", "edit", "write_file", "create"})
@@ -33,8 +33,10 @@ _GUARDED_SKILL_ACTIONS = frozenset({"patch", "edit", "write_file"})
 _state_lock = threading.Lock()
 # session_id -> (model, provider)
 _session_models: dict[str, tuple[str, str]] = {}
-# (session_id, skill) -> monotonic timestamp of latest explicit sim_memory record
-_recent_explicit_records: dict[tuple[str, str], float] = {}
+# thread_id -> (model, provider) for forks/subagents that omit session_id
+_thread_models: dict[int, tuple[str, str]] = {}
+# (session_id, skill) -> list of monotonic expiry timestamps (consumed 1-for-1 on post_tool_call)
+_recent_explicit_records: dict[tuple[str, str], list[float]] = {}
 # Active runtime config captured at register(ctx)
 _plugin_cfg: dict[str, Any] = {}
 
@@ -53,37 +55,55 @@ def _int_cfg(key: str, default: int) -> int:
 
 
 def _remember_session_model(session_id: str, model: Optional[str], provider: Optional[str] = None) -> None:
-    if not session_id or not model:
+    if not model:
         return
+    entry = (str(model), str(provider or ""))
+    tid = threading.get_ident()
     with _state_lock:
-        if len(_session_models) >= _MAX_SESSION_CACHE and session_id not in _session_models:
-            # Drop oldest inserted key.
-            _session_models.pop(next(iter(_session_models)), None)
-        _session_models[session_id] = (str(model), str(provider or ""))
+        if len(_thread_models) >= _MAX_SESSION_CACHE and tid not in _thread_models:
+            _thread_models.pop(next(iter(_thread_models)), None)
+        _thread_models[tid] = entry
+        if session_id:
+            if len(_session_models) >= _MAX_SESSION_CACHE and session_id not in _session_models:
+                _session_models.pop(next(iter(_session_models)), None)
+            _session_models[session_id] = entry
 
 
 def _lookup_session_model(session_id: str) -> tuple[str, str]:
+    """Return exact (model, provider) for this session or thread; never guess from another session."""
+    tid = threading.get_ident()
     with _state_lock:
         if session_id and session_id in _session_models:
             return _session_models[session_id]
-        if _session_models:
-            # Fallback to most recently seen active model when a fork runs without session_id.
-            return list(_session_models.values())[-1]
+        if tid in _thread_models:
+            return _thread_models[tid]
     return ("unknown", "")
 
 
 def _mark_explicit_record(session_id: str, skill: str) -> None:
+    expires = time.monotonic() + _RECORD_DEDUP_TTL_SECONDS
     with _state_lock:
-        _recent_explicit_records[(session_id or "", skill)] = time.monotonic()
+        bucket = _recent_explicit_records.setdefault((session_id or "", skill), [])
+        bucket.append(expires)
 
 
-def _had_recent_explicit_record(session_id: str, skill: str) -> bool:
+def _consume_explicit_record(session_id: str, skill: str) -> bool:
+    """Consume one pending explicit record token (1-for-1 with the next skill_manage op)."""
     now = time.monotonic()
     with _state_lock:
         for key in ((session_id or "", skill), ("", skill)):
-            ts = _recent_explicit_records.get(key)
-            if ts is not None and (now - ts) <= _RECORD_DEDUP_WINDOW_SECONDS:
+            bucket = _recent_explicit_records.get(key)
+            if not bucket:
+                continue
+            live = [exp for exp in bucket if exp >= now]
+            if live:
+                live.pop(0)
+                if live:
+                    _recent_explicit_records[key] = live
+                else:
+                    _recent_explicit_records.pop(key, None)
                 return True
+            _recent_explicit_records.pop(key, None)
     return False
 
 
@@ -225,6 +245,8 @@ def _on_post_tool_call(
     result: Any = None,
     status: str = "",
     session_id: str = "",
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
     **_: Any,
 ) -> None:
     """Auto-capture skill_manage edits that bypassed explicit `sim_memory(action='record')`."""
@@ -239,12 +261,15 @@ def _on_post_tool_call(
         if not ops:
             return
         store = _get_store()
-        model, provider = _lookup_session_model(session_id)
+        if model:
+            resolved_model, resolved_provider = str(model), str(provider or "")
+        else:
+            resolved_model, resolved_provider = _lookup_session_model(session_id)
         for op in ops:
             if op["action"] not in _MUTATING_SKILL_ACTIONS:
                 continue
             skill = _canonical_skill_name(op["name"])
-            if not skill or _had_recent_explicit_record(session_id, skill):
+            if not skill or _consume_explicit_record(session_id, skill):
                 continue
             what, files = _summarize_op(op)
             store.record_attempt(
@@ -254,8 +279,8 @@ def _on_post_tool_call(
                 files=files,
                 predicted="Unspecified (auto-captured; verify on next skill reuse)",
                 action=op["action"],
-                model=model,
-                provider=provider,
+                model=resolved_model,
+                provider=resolved_provider,
                 session_id=session_id,
                 auto_captured=True,
             )
@@ -279,12 +304,13 @@ def _on_skill_lifecycle(
 
 
 def _on_session_end(session_id: str = "", **_: Any) -> None:
-    if not session_id:
-        return
+    tid = threading.get_ident()
     with _state_lock:
-        _session_models.pop(session_id, None)
-        for key in [k for k in _recent_explicit_records if k[0] == session_id]:
-            _recent_explicit_records.pop(key, None)
+        _thread_models.pop(tid, None)
+        if session_id:
+            _session_models.pop(session_id, None)
+            for key in [k for k in _recent_explicit_records if k[0] == session_id]:
+                _recent_explicit_records.pop(key, None)
 
 
 # --- Tool (`sim_memory`) -----------------------------------------------------
@@ -333,6 +359,7 @@ _SIM_TOOL_SCHEMA: dict[str, Any] = {
             "target_id": {"type": "string", "description": "Canonical problem ID to merge into (for merge)."},
             "pending_only": {"type": "boolean", "description": "Only return pending attempts (for read)."},
             "model": {"type": "string", "description": "Override model name (auto-detected if omitted)."},
+            "force": {"type": "boolean", "description": "Allow same-session verification without reuse (for verify)."},
             "reason": {"type": "string", "description": "Reason for unlocking a guarded skill (for unlock)."},
         },
         "required": ["action"],
@@ -394,6 +421,7 @@ def _handle_sim_tool(args: dict[str, Any], **kwargs: Any) -> str:
                 outcome_notes=str(args.get("outcome_notes") or ""),
                 model=model,
                 session_id=session_id,
+                force=bool(args.get("force", False)),
             )
             return json.dumps({"success": True, **res}, ensure_ascii=False)
 
@@ -505,9 +533,10 @@ def _handle_slash(raw_args: str, **kwargs: Any) -> str:
             for att in prob.get("attempts", []):
                 reused = " (reused)" if att.get("reused_after_patch") else ""
                 auto = " [auto]" if att.get("auto_captured") else ""
+                same_m = " [same-model-verify]" if att.get("same_model_verified") else ""
                 lines.append(
                     f"  #{att['idx']} [{att['ts']}] {att['skill']} ({att['action']}, model={att['model']}){auto}: "
-                    f"observed={att['observed']}{reused}"
+                    f"observed={att['observed']}{reused}{same_m}"
                 )
                 lines.append(f"      what: {att['what']}")
                 lines.append(f"      predicted: {att['predicted']}")

@@ -249,6 +249,7 @@ class SimStore:
         outcome_notes: str = "",
         model: str = "unknown",
         session_id: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Record observed outcome for a specific (or latest pending) attempt."""
         obs = (observed or "").strip().lower()
@@ -280,11 +281,38 @@ class SimStore:
                 if target is None:
                     target = attempts[-1]
 
+            clean_model = (model or "unknown").strip()
+            clean_sid = (session_id or "").strip()
+            is_manual = clean_model == "manual"
+
+            # Prevent same-session self-certification before the patched skill was actually reused.
+            if (
+                not force
+                and not is_manual
+                and obs in SUCCESS_OUTCOMES
+                and clean_sid
+                and target.get("session_id") == clean_sid
+                and not target.get("reused_after_patch")
+            ):
+                raise ValueError(
+                    f"Cannot mark {prob['id']}#{target['idx']} as '{obs}' in the same session "
+                    f"before the patched skill has been reused. Wait for a real reuse (or pass force=True / use /sim verify)."
+                )
+
+            author_model = (target.get("model") or "unknown").strip()
+            same_model = bool(
+                not is_manual
+                and clean_model != "unknown"
+                and author_model != "unknown"
+                and clean_model == author_model
+            )
+
             target["observed"] = obs
             target["outcome_notes"] = (outcome_notes or "").strip()
             target["verified_at"] = _now_iso()
-            target["verified_model"] = (model or "unknown").strip()
-            target["verified_session_id"] = (session_id or "").strip()
+            target["verified_model"] = clean_model
+            target["verified_session_id"] = clean_sid
+            target["same_model_verified"] = same_model
 
             # A verified success clears any temporary unlock entry for that skill.
             skill = target.get("skill", "")
@@ -406,7 +434,7 @@ class SimStore:
         skill: str,
         *,
         max_consecutive_failures: int = 3,
-        max_pending_unverified: int = 4,
+        max_pending_unverified: int = 6,
     ) -> Optional[dict[str, Any]]:
         """Return a block descriptor if *skill* is stuck in a failing or unverified patch loop."""
         clean_skill = (skill or "").strip()
@@ -512,7 +540,7 @@ class SimStore:
         self,
         *,
         max_consecutive_failures: int = 3,
-        max_pending_unverified: int = 4,
+        max_pending_unverified: int = 6,
     ) -> str:
         """Render a concise SIM guidance + live alert block for the system prompt."""
         stats = self.summary()

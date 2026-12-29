@@ -43,9 +43,10 @@ class SimMemoryTests(unittest.TestCase):
         plugin._plugin_cfg.clear()
         plugin._plugin_cfg["base_dir"] = self.tmp_path
         plugin._plugin_cfg["max_consecutive_failures"] = 3
-        plugin._plugin_cfg["max_pending_unverified"] = 4
+        plugin._plugin_cfg["max_pending_unverified"] = 6
         with plugin._state_lock:
             plugin._session_models.clear()
+            plugin._thread_models.clear()
             plugin._recent_explicit_records.clear()
         self.store = store_mod.SimStore(base_dir=self.tmp_path)
 
@@ -214,7 +215,7 @@ class SimMemoryTests(unittest.TestCase):
         self.assertIn("pending=0", status_text)
 
     def test_unverified_pending_streak_blocks_blind_patches(self) -> None:
-        for i in range(4):
+        for i in range(6):
             self.store.record_attempt(
                 skill="noisy-skill",
                 root_cause=f"Auto patch {i}",
@@ -223,7 +224,7 @@ class SimMemoryTests(unittest.TestCase):
                 model="claude-opus-5.5",
                 auto_captured=True,
             )
-        blk = self.store.check_churn_guard("noisy-skill", max_pending_unverified=4)
+        blk = self.store.check_churn_guard("noisy-skill", max_pending_unverified=6)
         self.assertIsNotNone(blk)
         self.assertEqual(blk["reason"], "unverified_pending_streak")
         decision = plugin._on_pre_tool_call(
@@ -232,6 +233,82 @@ class SimMemoryTests(unittest.TestCase):
         )
         self.assertIsNotNone(decision)
         self.assertEqual(decision["action"], "block")
+
+    def test_no_cross_session_model_leakage(self) -> None:
+        import threading
+
+        plugin._on_pre_llm_call(session_id="sess-deepseek", model="deepseek-flash", provider="deepseek")
+        seen = {}
+
+        def _other_thread():
+            seen["val"] = plugin._lookup_session_model("sess-unknown")
+
+        t = threading.Thread(target=_other_thread)
+        t.start()
+        t.join()
+        self.assertEqual(seen["val"], ("unknown", ""))
+
+    def test_consume_on_use_dedup_does_not_swallow_second_patch(self) -> None:
+        plugin._on_pre_llm_call(session_id="sess-55", model="qwen-coder", provider="qwen-auto")
+        out = json.loads(
+            plugin._handle_sim_tool(
+                {
+                    "action": "record",
+                    "skill": "multi-patch-skill",
+                    "root_cause": "First bug",
+                    "what": "Fix first bug",
+                    "predicted": "First bug gone",
+                },
+                session_id="sess-55",
+            )
+        )
+        self.assertTrue(out["success"])
+
+        # First patch consumes the explicit record token (no duplicate).
+        plugin._on_post_tool_call(
+            tool_name="skill_manage",
+            args={"action": "patch", "name": "multi-patch-skill", "old_string": "a", "new_string": "b"},
+            result='{"success": true}',
+            session_id="sess-55",
+        )
+        # Second patch without a new record MUST be auto-captured.
+        plugin._on_post_tool_call(
+            tool_name="skill_manage",
+            args={"action": "patch", "name": "multi-patch-skill", "old_string": "c", "new_string": "d"},
+            result='{"success": true}',
+            session_id="sess-55",
+        )
+        entries = self.store.query(skill="multi-patch-skill")
+        total_attempts = sum(len(p["attempts"]) for p in entries)
+        self.assertEqual(total_attempts, 2)
+
+    def test_same_session_self_verify_blocked_until_reused(self) -> None:
+        res = self.store.record_attempt(
+            skill="self-verify-skill",
+            root_cause="Flaky step",
+            what="Added retry",
+            predicted="No more flake",
+            model="deepseek-flash",
+            session_id="sess-same",
+        )
+        # Same session without reuse -> rejected.
+        with self.assertRaises(ValueError):
+            self.store.verify_attempt(
+                problem_id=res["problem_id"],
+                observed="fixed",
+                model="deepseek-flash",
+                session_id="sess-same",
+            )
+        # Cross-session verification by a different model succeeds and flags same_model_verified=False.
+        verified = self.store.verify_attempt(
+            problem_id=res["problem_id"],
+            observed="fixed",
+            outcome_notes="Verified on qwen",
+            model="qwen-coder",
+            session_id="sess-next",
+        )
+        self.assertEqual(verified["attempt"]["observed"], "fixed")
+        self.assertFalse(verified["attempt"]["same_model_verified"])
 
 
 if __name__ == "__main__":

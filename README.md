@@ -16,7 +16,7 @@ Hermes's built-in background reviewer and curator patch skills automatically, bu
   - `/sim verify <P-id> <idx> <fixed|partial|missed|regressed> [notes]`
   - `/sim merge <source-id> <target-id>`
   - `/sim unlock <skill>` — acknowledge and reset a loop-guard block
-- **Anti-Loop Guard (`pre_tool_call`)**: Blocks blind `skill_manage` `patch`/`edit`/`write_file` calls when a skill hits `>= 3` consecutive `missed`/`regressed` attempts on the same root cause, or `>= 4` consecutive unverified `pending` patches.
+- **Anti-Loop Guard (`pre_tool_call`)**: Blocks blind `skill_manage` `patch`/`edit`/`write_file` calls when a skill hits `>= 3` consecutive `missed`/`regressed` attempts on the same root cause, or `>= 6` consecutive unverified `pending` patches.
 - **Auto-Capture Fallback (`post_tool_call`)**: If a skill is patched without an explicit `sim_memory(action="record")` call, logs a `pending` attempt automatically with the diff summary and active model.
 - **Reuse Tracking (`on_skill_lifecycle`)**: Marks `pending` attempts as `REUSED — READY TO VERIFY` when a patched skill is loaded again (`reuse_after_patch=True`).
 - **System Prompt Section (`sim-memory`)**: Reminds the agent to consult SIM before patching and surfaces pending verifications and guarded skills.
@@ -58,7 +58,7 @@ plugins:
   entries:
     sim-memory:
       max_consecutive_failures: 3
-      max_pending_unverified: 4
+      max_pending_unverified: 6
 ```
 
 Set either value to `0` to disable that guard.
