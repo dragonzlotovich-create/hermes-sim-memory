@@ -64,6 +64,57 @@ def normalize_root_cause(text: str) -> str:
     return cleaned
 
 
+def _attempt_order_key(att: dict[str, Any]) -> tuple[str, int]:
+    """Chronological ordering key for attempts (timestamp, then index as a tie-breaker)."""
+    try:
+        idx = int(att.get("idx", 0))
+    except (TypeError, ValueError):
+        idx = 0
+    return (str(att.get("ts") or ""), idx)
+
+
+def default_skill_failure_limit(max_consecutive_failures: int) -> int:
+    """Default per-skill backstop: a little looser than the per-problem limit (0 disables both)."""
+    if max_consecutive_failures <= 0:
+        return 0
+    return max(max_consecutive_failures + 2, 5)
+
+
+def _failure_buckets(attempts: list[dict[str, Any]]) -> dict[str, int]:
+    """Count failed/regressed attempts per authoring model since the most recent `fixed`.
+
+    *attempts* must be in chronological order. A `fixed` outcome from ANY model ends the streak
+    for every model (the problem was solved). `partial` and `pending` are neutral. Attempts with
+    unknown provenance form their own ``"unknown"`` bucket instead of matching every model.
+    """
+    buckets: dict[str, int] = {}
+    for att in reversed(attempts):
+        obs = att.get("observed")
+        if obs == "fixed":
+            break
+        if obs in FAILURE_OUTCOMES:
+            model = (att.get("model") or "").strip() or "unknown"
+            buckets[model] = buckets.get(model, 0) + 1
+    return buckets
+
+
+def _blocked_bucket(buckets: dict[str, int], current_model: str, limit: int) -> Optional[tuple[str, int]]:
+    """Return ``(model, count)`` when the relevant bucket reaches *limit*.
+
+    A known current model is judged only by its own bucket (a different model may retry: CRSI).
+    An unknown current model is judged by the worst bucket, so missing provenance never bypasses
+    the guard, while unrelated models' single failures are never summed together.
+    """
+    if limit <= 0 or not buckets:
+        return None
+    cur = (current_model or "").strip()
+    if cur and cur != "unknown":
+        count = buckets.get(cur, 0)
+        return (cur, count) if count >= limit else None
+    model, count = max(buckets.items(), key=lambda kv: (kv[1], kv[0]))
+    return (model, count) if count >= limit else None
+
+
 def resolve_data_dir(base_dir: Optional[Path] = None) -> Path:
     """Resolve `<hermes_home>/plugin-data/sim-memory/` dynamically per active profile.
 
@@ -201,8 +252,13 @@ class SimStore:
         return state
 
     def load(self) -> dict[str, Any]:
-        with self._locked():
-            return self._read_unlocked(quarantine_on_corrupt=False)
+        """Lock-free snapshot read.
+
+        Writers always publish via temp file + fsync + ``os.replace`` (see ``_atomic_write_json``),
+        so a reader never observes a torn file. Skipping the lock keeps fail-closed hooks such as
+        ``pre_tool_call`` from waiting on a writer's fsync. Mutators re-read under the lock.
+        """
+        return self._read_unlocked(quarantine_on_corrupt=False)
 
     def _resolve_problem_id(self, state: dict[str, Any], problem_id: str) -> str:
         pid = (problem_id or "").strip().upper()
@@ -344,19 +400,24 @@ class SimStore:
             target: Optional[dict[str, Any]] = None
             clean_skill = (skill or "").strip()
             if attempt_idx is not None:
+                try:
+                    wanted_idx = int(attempt_idx)
+                except (TypeError, ValueError):
+                    raise ValueError(f"attempt_idx must be an integer, got {attempt_idx!r}") from None
                 for att in attempts:
-                    if att.get("idx") == attempt_idx:
+                    if att.get("idx") == wanted_idx:
                         target = att
                         break
                 if target is None:
                     raise ValueError(f"Attempt #{attempt_idx} not found on {prob['id']}")
             else:
-                for att in reversed(attempts):
-                    if clean_skill and att.get("skill") != clean_skill:
-                        continue
-                    if att.get("observed") == "pending":
-                        target = att
-                        break
+                pending = [
+                    att
+                    for att in attempts
+                    if att.get("observed") == "pending" and (not clean_skill or att.get("skill") == clean_skill)
+                ]
+                if pending:
+                    target = max(pending, key=_attempt_order_key)
                 if target is None:
                     raise ValueError(
                         f"No pending attempt found on {prob['id']}"
@@ -368,13 +429,30 @@ class SimStore:
             clean_provider = "" if manual else (provider or "").strip()
             clean_sid = (session_id or "").strip()
 
-            # Require real reuse before marking an edit as fixed/partial (unless human /sim verify or force=True).
-            if not force and not manual and obs in SUCCESS_OUTCOMES and not target.get("reused_after_patch"):
-                raise ValueError(
-                    f"Cannot mark {prob['id']}#{target['idx']} as '{obs}' before the patched skill "
-                    f"has been reused in a subsequent session. Wait for real reuse or ask the user to run "
-                    f"`/sim verify {prob['id']} {target['idx']} {obs} <notes>`."
-                )
+            if not force and not manual:
+                ref = f"{prob['id']}#{target['idx']}"
+                human_hint = f"ask the user to run `/sim verify {prob['id']} {target['idx']} {obs} <notes>`"
+                # Agents may only close open attempts; rewriting a recorded verdict is human-only.
+                if target.get("observed") != "pending":
+                    raise ValueError(
+                        f"{ref} is already '{target.get('observed')}'; only pending attempts can be verified "
+                        f"by the agent. To change a recorded outcome, {human_hint}."
+                    )
+                if obs in SUCCESS_OUTCOMES:
+                    # Require real reuse in a subsequent session before marking an edit as fixed/partial.
+                    if not target.get("reused_after_patch"):
+                        raise ValueError(
+                            f"Cannot mark {ref} as '{obs}' before the patched skill has been reused in a "
+                            f"subsequent session. Wait for real reuse or {human_hint}."
+                        )
+                    att_sid = (target.get("session_id") or "").strip()
+                    if not clean_sid or clean_sid == att_sid:
+                        raise ValueError(
+                            f"Cannot mark {ref} as '{obs}' from the session that authored it; "
+                            f"verification must come from a later session that reused the skill, or {human_hint}."
+                        )
+                    if not (outcome_notes or "").strip():
+                        raise ValueError(f"outcome_notes (concrete evidence) is required to mark {ref} as '{obs}'.")
 
             author_model = (target.get("model") or "unknown").strip()
             author_provider = (target.get("provider") or "").strip()
@@ -398,10 +476,14 @@ class SimStore:
             return {"problem_id": prob["id"], "attempt": target}
 
     def mark_skill_reused(self, skill: str, *, session_id: str = "") -> int:
-        """Flag pending attempts for *skill* as exercised when loaded in a different session."""
+        """Flag pending attempts for *skill* as exercised when loaded in a different session.
+
+        Fails closed: a load without any session identity cannot prove it is a *different*
+        session from the author, so it never counts as reuse.
+        """
         clean_skill = (skill or "").strip()
         clean_sid = (session_id or "").strip()
-        if not clean_skill:
+        if not clean_skill or not clean_sid:
             return 0
         marked = 0
         with self._locked():
@@ -414,18 +496,50 @@ class SimStore:
                         continue
                     # Same-session skill_view right after patching does not count as real reuse.
                     att_sid = (att.get("session_id") or "").strip()
-                    if clean_sid and att_sid and clean_sid == att_sid:
+                    if clean_sid == att_sid:
                         continue
                     att["reused_after_patch"] = True
-                    if clean_sid:
-                        att["reused_session_id"] = clean_sid
+                    att["reused_session_id"] = clean_sid
                     marked += 1
             if marked:
                 _atomic_write_json(self.store_path, state)
         return marked
 
+    def discard_attempt(self, problem_id: str, attempt_idx: int) -> bool:
+        """Remove an explicit attempt whose skill write never landed (failed, blocked, or staged).
+
+        Only pending, non-auto-captured attempts are removed. A problem left with no attempts is
+        dropped unless another ID aliases to it. ``next_id`` is never rewound.
+        """
+        with self._locked():
+            state = self._read_unlocked(quarantine_on_corrupt=True)
+            prob = self._find_problem(state, problem_id)
+            if prob is None:
+                return False
+            attempts = prob.get("attempts", [])
+            keep = [
+                att
+                for att in attempts
+                if not (
+                    att.get("idx") == attempt_idx
+                    and att.get("observed") == "pending"
+                    and not att.get("auto_captured")
+                )
+            ]
+            if len(keep) == len(attempts):
+                return False
+            prob["attempts"] = keep
+            if not keep and prob["id"] not in state["aliases"].values():
+                state["problems"] = [p for p in state["problems"] if p is not prob]
+            _atomic_write_json(self.store_path, state)
+            return True
+
     def merge_problems(self, source_id: str, target_id: str) -> dict[str, Any]:
-        """Merge *source_id* into *target_id*, preserving attempt IDs, root causes, and aliases."""
+        """Merge *source_id* into *target_id* (human-only via `/sim merge`).
+
+        Existing target attempt indices are untouched; source attempts are appended in timestamp
+        order with fresh indices, and their original reference is kept in ``merged_from``.
+        """
         with self._locked():
             state = self._read_unlocked(quarantine_on_corrupt=True)
             src = self._find_problem(state, source_id)
@@ -439,7 +553,7 @@ class SimStore:
 
             dst_attempts = list(dst.get("attempts", []))
             max_idx = max((int(a.get("idx", 0)) for a in dst_attempts), default=0)
-            for att in src.get("attempts", []):
+            for att in sorted(src.get("attempts", []), key=_attempt_order_key):
                 max_idx += 1
                 copied = dict(att)
                 copied["idx"] = max_idx
@@ -528,10 +642,13 @@ class SimStore:
         current_model: str = "",
         max_consecutive_failures: int = 3,
         max_pending_unverified: int = 6,
+        max_skill_consecutive_failures: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
         clean_skill = (skill or "").strip()
         if not clean_skill:
             return None
+        if max_skill_consecutive_failures is None:
+            max_skill_consecutive_failures = default_skill_failure_limit(max_consecutive_failures)
 
         unlock = state.get("unlocked_skills", {}).get(clean_skill)
         unlocked_at = str(unlock.get("unlocked_at") or "") if isinstance(unlock, dict) else ""
@@ -546,37 +663,42 @@ class SimStore:
                 skill_attempts.append((prob["id"], prob.get("root_cause", ""), att))
         if not skill_attempts:
             return None
-        skill_attempts.sort(key=lambda item: str(item[2].get("ts", "")))
+        skill_attempts.sort(key=lambda item: _attempt_order_key(item[2]))
 
-        # 1) Model-aware failure streak per problem (CRSI: a stronger/different model may retry).
+        # 1) Model-aware failure streak per problem (CRSI: a different model may retry).
         if max_consecutive_failures > 0:
-            by_prob: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+            by_prob: dict[str, list[dict[str, Any]]] = {}
+            root_causes: dict[str, str] = {}
             for pid, rc, att in skill_attempts:
-                by_prob.setdefault(pid, []).append((rc, att))
-            clean_cur = (current_model or "").strip()
-            for pid, items in by_prob.items():
-                streak = 0
-                for _rc, att in reversed(items):
-                    att_model = (att.get("model") or "unknown").strip()
-                    if clean_cur and clean_cur != "unknown" and att_model != "unknown" and att_model != clean_cur:
-                        continue
-                    obs = att.get("observed")
-                    if obs in FAILURE_OUTCOMES:
-                        streak += 1
-                    elif obs in SUCCESS_OUTCOMES:
-                        break
-                if streak >= max_consecutive_failures:
+                by_prob.setdefault(pid, []).append(att)
+                root_causes[pid] = rc
+            for pid, atts in by_prob.items():
+                hit = _blocked_bucket(_failure_buckets(atts), current_model, max_consecutive_failures)
+                if hit is not None:
                     return {
                         "reason": "consecutive_failures",
                         "skill": clean_skill,
                         "problem_id": pid,
-                        "root_cause": items[-1][0],
-                        "model": clean_cur or "any",
-                        "count": streak,
+                        "root_cause": root_causes[pid],
+                        "model": hit[0],
+                        "count": hit[1],
                         "limit": max_consecutive_failures,
                     }
 
-        # 2) Consecutive unverified pending attempts on this skill.
+        # 2) Per-skill backstop across all problems (paraphrased root causes cannot reset the streak).
+        if max_skill_consecutive_failures > 0:
+            atts = [att for _pid, _rc, att in skill_attempts]
+            hit = _blocked_bucket(_failure_buckets(atts), current_model, max_skill_consecutive_failures)
+            if hit is not None:
+                return {
+                    "reason": "skill_consecutive_failures",
+                    "skill": clean_skill,
+                    "model": hit[0],
+                    "count": hit[1],
+                    "limit": max_skill_consecutive_failures,
+                }
+
+        # 3) Consecutive unverified pending attempts on this skill.
         if max_pending_unverified > 0:
             pending_streak = 0
             for _pid, _rc, att in reversed(skill_attempts):
@@ -588,6 +710,7 @@ class SimStore:
                 return {
                     "reason": "unverified_pending_streak",
                     "skill": clean_skill,
+                    "model": "any",
                     "count": pending_streak,
                     "limit": max_pending_unverified,
                 }
@@ -601,23 +724,35 @@ class SimStore:
         current_model: str = "",
         max_consecutive_failures: int = 3,
         max_pending_unverified: int = 6,
+        max_skill_consecutive_failures: Optional[int] = None,
+        state: Optional[dict[str, Any]] = None,
     ) -> Optional[dict[str, Any]]:
-        """Return a block descriptor if *skill* is stuck in a failing or unverified patch loop."""
+        """Return a block descriptor if *skill* is stuck in a failing or unverified patch loop.
+
+        Pass a pre-loaded *state* to evaluate several skills against one snapshot.
+        """
         return self._check_churn_in_state(
-            self.load(),
+            state if state is not None else self.load(),
             skill,
             current_model=current_model,
             max_consecutive_failures=max_consecutive_failures,
             max_pending_unverified=max_pending_unverified,
+            max_skill_consecutive_failures=max_skill_consecutive_failures,
         )
 
     def summary(
         self,
         *,
+        current_model: str = "",
         max_consecutive_failures: int = 3,
         max_pending_unverified: int = 6,
+        max_skill_consecutive_failures: Optional[int] = None,
     ) -> dict[str, Any]:
-        """Single-read aggregate stats + guarded skills."""
+        """Single-read aggregate stats + guarded skills.
+
+        With a known *current_model* the guard list matches what that model would hit; with an
+        unknown model each entry names the worst-affected model in ``model``.
+        """
         state = self.load()
         problems = state["problems"]
         total_attempts = 0
@@ -656,8 +791,10 @@ class SimStore:
                 blk := self._check_churn_in_state(
                     state,
                     sk,
+                    current_model=current_model,
                     max_consecutive_failures=max_consecutive_failures,
                     max_pending_unverified=max_pending_unverified,
+                    max_skill_consecutive_failures=max_skill_consecutive_failures,
                 )
             )
         ]

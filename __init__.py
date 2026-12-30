@@ -1,11 +1,12 @@
 """Self-Improvement Memory (SIM) plugin for Hermes Agent.
 
 Brings the SIM pattern from arXiv:2611.18856 into Hermes's skill evolution loop:
-- `sim_memory` tool for reading, recording, verifying, and merging SIM entries.
-- `/sim` slash command for human inspection, verification, and unlocking guards.
-- `pre_api_request` model/provider provenance tracking keyed by `(session_id, task_id)`.
+- `sim_memory` tool for reading, recording, and verifying SIM entries.
+- `/sim` slash command for human inspection, verification, merging, and unlocking guards.
+- `pre_api_request` model/provider/platform provenance tracking keyed by `(session_id, task_id)`.
 - `pre_tool_call` anti-loop guard on `skill_manage` mutations (model-aware CRSI).
-- `post_tool_call` auto-capture fallback (batch-grouped, ignores failed/staged ops).
+- `post_tool_call` auto-capture fallback (batch-grouped); explicit records whose write never
+  landed (failed, blocked, or staged) are rolled back.
 - `on_skill_lifecycle` cross-session reuse tracking to flag attempts ready for verification.
 - Static system prompt section (cache-friendly, never goes stale mid-session).
 """
@@ -19,30 +20,34 @@ import time
 from collections import OrderedDict
 from typing import Any, Callable, Mapping, Optional
 
-from .store import SimStore, VALID_OBSERVED
+from .store import SimStore, VALID_OBSERVED, default_skill_failure_limit
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 _DEFAULT_MAX_PENDING_UNVERIFIED = 6
-_RECORD_DEDUP_TTL_SECONDS = 900.0
+_RECORD_DEDUP_TTL_SECONDS = 120.0
 _MAX_SESSION_CACHE = 512
+# Hermes platforms whose skill loads are maintenance passes, not real reuse of a skill.
+_NON_REUSE_PLATFORMS = frozenset({"curator"})
 
 _MUTATING_SKILL_ACTIONS = frozenset({"patch", "edit", "write_file", "create", "remove_file", "delete"})
-_GUARDED_SKILL_ACTIONS = frozenset({"patch", "edit", "write_file", "remove_file", "delete"})
+# `create` is guarded too: it can only succeed when the skill is gone, i.e. a blocked skill being re-created.
+_GUARDED_SKILL_ACTIONS = _MUTATING_SKILL_ACTIONS
 
 _STATIC_PROMPT_SECTION = """### Self-Improvement Memory (SIM) for Skills
 Before mutating any skill with `skill_manage` (use `tool_call(name="sim_memory", ...)` if deferred behind Tool Search):
 1. Call `sim_memory(action="read", skill="<name>")` to inspect prior root causes, edits, models, and observed outcomes.
 2. Call `sim_memory(action="record", skill="<name>", root_cause="..." or problem_id="P...", what="...", predicted="...")` **BEFORE** calling `skill_manage`.
-3. When reusing a previously patched skill in a new session, close the loop with `sim_memory(action="verify", problem_id="P...", observed="fixed|partial|missed|regressed", outcome_notes="...")`.
+3. When a later session reuses a previously patched skill, close the loop with `sim_memory(action="verify", problem_id="P...", observed="fixed|partial|missed|regressed", outcome_notes="<concrete evidence>")`. The session that made the edit cannot mark it fixed.
 4. Never repeat an edit that already failed on the same model without new evidence; reassess inherited fixes when switching models."""
 
 _state_lock = threading.Lock()
-# LRU: (session_id, task_id) -> (model, provider)
-_model_cache: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
-# (session_id, skill) -> list of monotonic expiry timestamps (consumed 1-for-1 on post_tool_call)
-_recent_explicit_records: dict[tuple[str, str], list[float]] = {}
+# LRU: (session_id, task_id) -> (model, provider, platform)
+_model_cache: OrderedDict[tuple[str, str], tuple[str, str, str]] = OrderedDict()
+# (session_id, skill) -> list of (monotonic expiry, problem_id, attempt_idx) tokens,
+# consumed 1-for-1 on post_tool_call so a recorded attempt can be rolled back if its write never lands.
+_recent_explicit_records: dict[tuple[str, str], list[tuple[float, str, int]]] = {}
 # Active runtime config / get_config getter captured at register(ctx)
 _plugin_cfg: dict[str, Any] = {}
 _get_config_fn: Optional[Callable[[str, Any], Any]] = None
@@ -68,14 +73,32 @@ def _int_cfg(key: str, default: int) -> int:
         return default
 
 
-def _remember_model(session_id: str, task_id: str, model: Optional[str], provider: Optional[str] = None) -> None:
+def _guard_limits() -> dict[str, int]:
+    """Resolve all guard thresholds from runtime config (0 disables a guard)."""
+    max_fail = _int_cfg("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES)
+    return {
+        "max_consecutive_failures": max_fail,
+        "max_pending_unverified": _int_cfg("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED),
+        "max_skill_consecutive_failures": _int_cfg(
+            "max_skill_consecutive_failures", default_skill_failure_limit(max_fail)
+        ),
+    }
+
+
+def _remember_model(
+    session_id: str,
+    task_id: str,
+    model: Optional[str],
+    provider: Optional[str] = None,
+    platform: Optional[str] = None,
+) -> None:
     if not model:
         return
     clean_sid = (session_id or "").strip()
     clean_tid = (task_id or "").strip()
     if not clean_sid and not clean_tid:
         return
-    entry = (str(model), str(provider or ""))
+    entry = (str(model), str(provider or ""), str(platform or "").strip().lower())
     with _state_lock:
         for key in ((clean_sid, clean_tid), (clean_sid, "")) if (clean_sid and clean_tid) else ((clean_sid, clean_tid),):
             _model_cache[key] = entry
@@ -84,8 +107,7 @@ def _remember_model(session_id: str, task_id: str, model: Optional[str], provide
                 _model_cache.popitem(last=False)
 
 
-def _lookup_model(session_id: str, task_id: str = "") -> tuple[str, str]:
-    """Return exact (model, provider) for `(session_id, task_id)` or `(session_id, "")`; never guess."""
+def _lookup_entry(session_id: str, task_id: str = "") -> Optional[tuple[str, str, str]]:
     clean_sid = (session_id or "").strip()
     clean_tid = (task_id or "").strip()
     with _state_lock:
@@ -93,36 +115,44 @@ def _lookup_model(session_id: str, task_id: str = "") -> tuple[str, str]:
             if key in _model_cache:
                 _model_cache.move_to_end(key)
                 return _model_cache[key]
-    return ("unknown", "")
+    return None
 
 
-def _mark_explicit_record(session_id: str, skill: str) -> None:
+def _lookup_model(session_id: str, task_id: str = "") -> tuple[str, str]:
+    """Return exact (model, provider) for `(session_id, task_id)` or `(session_id, "")`; never guess."""
+    entry = _lookup_entry(session_id, task_id)
+    return (entry[0], entry[1]) if entry else ("unknown", "")
+
+
+def _lookup_platform(session_id: str, task_id: str = "") -> str:
+    entry = _lookup_entry(session_id, task_id)
+    return entry[2] if entry else ""
+
+
+def _mark_explicit_record(session_id: str, skill: str, problem_id: str, attempt_idx: int) -> None:
     clean_sid = (session_id or "").strip()
     expires = time.monotonic() + _RECORD_DEDUP_TTL_SECONDS
     with _state_lock:
         bucket = _recent_explicit_records.setdefault((clean_sid, skill), [])
-        bucket.append(expires)
+        bucket.append((expires, str(problem_id), int(attempt_idx)))
 
 
-def _consume_explicit_record(session_id: str, skill: str) -> bool:
-    """Consume one pending explicit record token for this exact `(session_id, skill)`."""
+def _consume_explicit_record(session_id: str, skill: str) -> Optional[tuple[str, int]]:
+    """Consume the oldest live explicit-record token for `(session_id, skill)`; return `(problem_id, idx)`."""
     clean_sid = (session_id or "").strip()
     now = time.monotonic()
     with _state_lock:
         key = (clean_sid, skill)
-        bucket = _recent_explicit_records.get(key)
-        if not bucket:
-            return False
-        live = [exp for exp in bucket if exp >= now]
+        live = [tok for tok in _recent_explicit_records.get(key, []) if tok[0] >= now]
+        if not live:
+            _recent_explicit_records.pop(key, None)
+            return None
+        _expires, pid, idx = live.pop(0)
         if live:
-            live.pop(0)
-            if live:
-                _recent_explicit_records[key] = live
-            else:
-                _recent_explicit_records.pop(key, None)
-            return True
-        _recent_explicit_records.pop(key, None)
-    return False
+            _recent_explicit_records[key] = live
+        else:
+            _recent_explicit_records.pop(key, None)
+        return (pid, idx)
 
 
 def _extract_skill_ops(args: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -199,11 +229,12 @@ def _on_pre_api_request(
     task_id: str = "",
     model: Optional[str] = None,
     provider: Optional[str] = None,
+    platform: Optional[str] = None,
     **_: Any,
 ) -> None:
-    """Capture exact (model, provider) on every LLM API request (turns, /refine, forks, failovers)."""
+    """Capture exact (model, provider, platform) on every LLM API request (turns, /refine, forks, failovers)."""
     try:
-        _remember_model(session_id, task_id, model, provider)
+        _remember_model(session_id, task_id, model, provider, platform)
     except Exception:
         logger.debug("sim-memory pre_api_request failed", exc_info=True)
 
@@ -224,8 +255,8 @@ def _on_pre_tool_call(
             return None
         store = _get_store()
         current_model, _ = _lookup_model(session_id, task_id)
-        max_fail = _int_cfg("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES)
-        max_pend = _int_cfg("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED)
+        limits = _guard_limits()
+        state = None  # loaded lazily, once per call, without taking the store lock
         seen_skills: set[str] = set()
         for op in ops:
             if op["action"] not in _GUARDED_SKILL_ACTIONS:
@@ -234,34 +265,34 @@ def _on_pre_tool_call(
             if not skill or skill in seen_skills:
                 continue
             seen_skills.add(skill)
-            blk = store.check_churn_guard(
-                skill,
-                current_model=current_model,
-                max_consecutive_failures=max_fail,
-                max_pending_unverified=max_pend,
-            )
+            if state is None:
+                state = store.load()
+            blk = store.check_churn_guard(skill, current_model=current_model, state=state, **limits)
             if blk is None:
                 continue
+            prefix = f"SIM loop guard blocked {op['action']} on skill '{skill}': "
+            suffix = (
+                f" Do not work around this by editing the skill's files with other tools; "
+                f"ask the user to run `/sim unlock {skill}` if a retry is justified."
+            )
             if blk["reason"] == "consecutive_failures":
-                return {
-                    "action": "block",
-                    "message": (
-                        f"SIM loop guard blocked {op['action']} on skill '{skill}': "
-                        f"problem {blk['problem_id']} ({blk['root_cause']!r}) already has "
-                        f"{blk['count']} failed/regressed attempts on model '{blk['model']}' (limit {blk['limit']}). "
-                        f"Inspect sim_memory(action='read', skill='{skill}'), switch strategy/model, "
-                        f"or ask the user to run `/sim unlock {skill}`."
-                    ),
-                }
-            return {
-                "action": "block",
-                "message": (
-                    f"SIM loop guard blocked {op['action']} on skill '{skill}': "
+                detail = (
+                    f"problem {blk['problem_id']} ({blk['root_cause']!r}) already has "
+                    f"{blk['count']} failed/regressed attempts on model '{blk['model']}' (limit {blk['limit']}). "
+                    f"Inspect sim_memory(action='read', skill='{skill}') and switch strategy or model."
+                )
+            elif blk["reason"] == "skill_consecutive_failures":
+                detail = (
+                    f"{blk['count']} failed/regressed attempts across its problems on model '{blk['model']}' "
+                    f"since the last fix (limit {blk['limit']}). Rephrasing the root cause does not reset this. "
+                    f"Inspect sim_memory(action='read', skill='{skill}') and switch strategy or model."
+                )
+            else:
+                detail = (
                     f"{blk['count']} consecutive unverified pending patches (limit {blk['limit']}). "
-                    f"Verify earlier attempts with sim_memory(action='verify', ...) after reuse, "
-                    f"or ask the user to run `/sim unlock {skill}`."
-                ),
-            }
+                    f"Verify earlier attempts with sim_memory(action='verify', ...) after reuse in a later session."
+                )
+            return {"action": "block", "message": prefix + detail + suffix}
     except Exception:
         logger.debug("sim-memory pre_tool_call guard error (fail-open)", exc_info=True)
     return None
@@ -286,18 +317,23 @@ def _on_post_tool_call(
 
         # Check failure or staged-for-approval outcomes via parsed JSON.
         parsed = _parse_tool_result(result)
-        failed = bool(status and str(status).lower() in {"error", "blocked", "cancelled"})
+        not_applied = bool(status and str(status).lower() in {"error", "blocked", "cancelled"})
         if parsed is not None:
             if parsed.get("success") is False or (parsed.get("error") and not parsed.get("success")):
-                failed = True
+                not_applied = True
             if parsed.get("staged") is True:
-                return  # Not applied yet; do not record or consume tokens.
-        if failed:
-            # Drop any explicit record token prepared for this failed call so it cannot swallow a later edit.
-            for op in ops:
-                sk = _canonical_skill_name(op["name"])
-                if sk:
-                    _consume_explicit_record(session_id, sk)
+                # Staged for approval: nothing landed now, and approval replays outside tool hooks.
+                not_applied = True
+        if not_applied:
+            # Roll back the explicit record prepared for this call (one token per skill) so it neither
+            # lingers as a pending attempt that never landed nor swallows a later edit.
+            store = _get_store()
+            for sk in dict.fromkeys(_canonical_skill_name(op["name"]) for op in ops):
+                if not sk:
+                    continue
+                token = _consume_explicit_record(session_id, sk)
+                if token is not None:
+                    store.discard_attempt(token[0], token[1])
             return
 
         # Group batch operations per skill so a multi-op edit counts as ONE attempt per skill.
@@ -314,7 +350,7 @@ def _on_post_tool_call(
         store = _get_store()
         resolved_model, resolved_provider = _lookup_model(session_id, task_id)
         for skill, skill_ops in by_skill.items():
-            if _consume_explicit_record(session_id, skill):
+            if _consume_explicit_record(session_id, skill) is not None:
                 continue
             summaries: list[str] = []
             files: list[str] = []
@@ -325,9 +361,12 @@ def _on_post_tool_call(
                     if f not in files:
                         files.append(f)
             what = summaries[0] if len(summaries) == 1 else f"Auto-captured {len(summaries)}-op batch: " + "; ".join(summaries[:3])
+            # One synthetic problem per (skill, session): unrelated unrecorded edits from different
+            # sessions must not share a failure streak or a guard message.
+            scope = (session_id or "").strip() or "no session"
             store.record_attempt(
                 skill=skill,
-                root_cause=f"Unclassified maintenance on {skill}",
+                root_cause=f"Unclassified maintenance on {skill} (session {scope})",
                 what=what,
                 files=files,
                 predicted="Unspecified (auto-captured; verify on next skill reuse)",
@@ -345,12 +384,23 @@ def _on_skill_lifecycle(
     action: str = "",
     skill_name: str = "",
     session_id: str = "",
+    task_id: str = "",
     **_: Any,
 ) -> None:
-    """Mark pending SIM attempts as exercised when a patched skill is loaded in a subsequent session."""
+    """Mark pending SIM attempts as exercised when a patched skill is loaded in a subsequent session.
+
+    `/<skill>` and cron loads pass only `task_id` (which carries the session id there), so fall back
+    to it. Loads without any identity, and curator maintenance passes, never count as reuse.
+    """
     try:
-        if action == "loaded" and skill_name:
-            _get_store().mark_skill_reused(_canonical_skill_name(skill_name), session_id=session_id)
+        if action != "loaded" or not skill_name:
+            return
+        sid = (session_id or "").strip() or (task_id or "").strip()
+        if not sid:
+            return
+        if _lookup_platform(sid, task_id if session_id else "") in _NON_REUSE_PLATFORMS:
+            return
+        _get_store().mark_skill_reused(_canonical_skill_name(skill_name), session_id=sid)
     except Exception:
         logger.debug("sim-memory on_skill_lifecycle failed", exc_info=True)
 
@@ -382,12 +432,12 @@ _SIM_TOOL_SCHEMA: dict[str, Any] = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["read", "record", "verify", "merge", "status"],
+                "enum": ["read", "record", "verify", "status"],
                 "description": (
                     "read: inspect SIM entries (filter by skill/problem_id/pending_only); "
                     "record: log a skill edit with root_cause (or problem_id), what, and predicted outcome BEFORE calling skill_manage; "
-                    "verify: set observed outcome (fixed|partial|missed|regressed) on a pending attempt after reuse; "
-                    "merge: merge duplicate problem source_id into target_id; "
+                    "verify: set observed outcome (fixed|partial|missed|regressed) on a pending attempt; fixed/partial "
+                    "require reuse in a later session than the edit plus outcome_notes evidence; "
                     "status: aggregate counts and guarded skills."
                 ),
             },
@@ -401,16 +451,14 @@ _SIM_TOOL_SCHEMA: dict[str, Any] = {
                 "items": {"type": "string"},
                 "description": "Relative files touched inside the skill directory (optional, for record).",
             },
-            "edit_action": {"type": "string", "description": "patch | edit | write_file | create | remove_file (optional, for record)."},
+            "edit_action": {"type": "string", "description": "patch | edit | write_file | create | remove_file | delete (optional, for record)."},
             "attempt_idx": {"type": "integer", "description": "1-based attempt index on problem_id (optional, for verify)."},
             "observed": {
                 "type": "string",
                 "enum": ["fixed", "partial", "missed", "regressed"],
                 "description": "Observed outcome after reusing the patched skill (for verify).",
             },
-            "outcome_notes": {"type": "string", "description": "Short evidence explaining the observed outcome (for verify)."},
-            "source_id": {"type": "string", "description": "Duplicate problem ID to merge from (for merge)."},
-            "target_id": {"type": "string", "description": "Canonical problem ID to merge into (for merge)."},
+            "outcome_notes": {"type": "string", "description": "Concrete evidence for the observed outcome (for verify; required for fixed/partial)."},
             "pending_only": {"type": "boolean", "description": "Only return pending attempts (for read)."},
         },
         "required": ["action"],
@@ -428,10 +476,8 @@ def _handle_sim_tool(args: Optional[dict[str, Any]], **kwargs: Any) -> str:
 
     try:
         if action == "status":
-            max_fail = _int_cfg("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES)
-            max_pend = _int_cfg("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED)
-            stats = store.summary(max_consecutive_failures=max_fail, max_pending_unverified=max_pend)
-            return json.dumps({"success": True, **stats}, ensure_ascii=False)
+            stats = store.summary(current_model=detected_model, **_guard_limits())
+            return json.dumps({"success": True, "current_model": detected_model, **stats}, ensure_ascii=False)
 
         if action == "read":
             skill = _canonical_skill_name(str(safe_args.get("skill") or "")) or None
@@ -457,7 +503,7 @@ def _handle_sim_tool(args: Optional[dict[str, Any]], **kwargs: Any) -> str:
                 session_id=session_id,
                 auto_captured=False,
             )
-            _mark_explicit_record(session_id, skill)
+            _mark_explicit_record(session_id, skill, res["problem_id"], res["attempt"]["idx"])
             return json.dumps({"success": True, **res}, ensure_ascii=False)
 
         if action == "verify":
@@ -477,11 +523,10 @@ def _handle_sim_tool(args: Optional[dict[str, Any]], **kwargs: Any) -> str:
             return json.dumps({"success": True, **res}, ensure_ascii=False)
 
         if action == "merge":
-            res = store.merge_problems(
-                source_id=str(safe_args.get("source_id") or ""),
-                target_id=str(safe_args.get("target_id") or ""),
+            return json.dumps(
+                {"success": False, "error": "merge is human-only; ask the user to run `/sim merge <source> <target>`."},
+                ensure_ascii=False,
             )
-            return json.dumps({"success": True, **res}, ensure_ascii=False)
 
         return json.dumps({"success": False, "error": f"Unknown action: {action!r}"}, ensure_ascii=False)
     except Exception as exc:
@@ -523,9 +568,7 @@ def _handle_slash(raw_args: str, **kwargs: Any) -> str:
 
     try:
         if sub == "status":
-            max_fail = _int_cfg("max_consecutive_failures", _DEFAULT_MAX_CONSECUTIVE_FAILURES)
-            max_pend = _int_cfg("max_pending_unverified", _DEFAULT_MAX_PENDING_UNVERIFIED)
-            stats = store.summary(max_consecutive_failures=max_fail, max_pending_unverified=max_pend)
+            stats = store.summary(**_guard_limits())
             lines = [
                 f"[sim-memory] Problems: {stats['problems']} | Attempts: {stats['attempts']} "
                 f"(fixed={stats['fixed']}, partial={stats['partial']}, failed={stats['failed']}, "
@@ -536,7 +579,9 @@ def _handle_slash(raw_args: str, **kwargs: Any) -> str:
             if stats["guarded"]:
                 lines.append("  Loop-guarded:")
                 for blk in stats["guarded"]:
-                    lines.append(f"    - {blk['skill']}: {blk['reason']} ({blk['count']}/{blk['limit']})")
+                    lines.append(
+                        f"    - {blk['skill']}: {blk['reason']} ({blk['count']}/{blk['limit']}, model={blk['model']})"
+                    )
             return "\n".join(lines)
 
         if sub == "list":
