@@ -1,4 +1,4 @@
-"""Unit and regression tests for the sim-memory Hermes plugin (v0.2.1)."""
+"""Unit and regression tests for the sim-memory Hermes plugin (v0.2.2)."""
 
 from __future__ import annotations
 
@@ -652,6 +652,359 @@ class SimMemoryV2Tests(unittest.TestCase):
         unlock_out = plugin._handle_slash("unlock slash-sk")
         self.assertIn("Unlocked loop guard", unlock_out)
         self.assertNotIn("Loop-guarded:", plugin._handle_slash("status"))
+
+    def test_label_style_problem_id_skill_inference_and_duplicate_record(self) -> None:
+        """Agents inventing ids like `P-growbar-labels`, omitting `skill`, or double-sending a record."""
+        # 1) Unknown label-style id WITH root_cause opens a new problem and reports a warning.
+        res = self.store.record_attempt(
+            skill="html-data-report",
+            problem_id="P-growbar-labels",
+            root_cause="Value label overlaps the bar",
+            what="Move value out of the track",
+            predicted="No overlap",
+            model="deepseek-flash",
+            session_id="s-a",
+        )
+        self.assertEqual(res["problem_id"], "P1")
+        self.assertIn("P-growbar-labels", res["warning"])
+        self.assertIn("opened new problem P1", res["warning"])
+
+        # 2) Existing id without `skill` infers the skill from the problem.
+        res2 = self.store.record_attempt(
+            problem_id="P1",
+            root_cause="Value label overlaps the bar",
+            what="Second tweak",
+            predicted="Still fine",
+            model="deepseek-flash",
+            session_id="s-a",
+        )
+        self.assertEqual(res2["attempt"]["skill"], "html-data-report")
+
+        # 3) Unknown id WITHOUT root_cause errors with the real ids listed.
+        with self.assertRaises(ValueError) as ctx:
+            self.store.record_attempt(
+                skill="html-data-report",
+                problem_id="P-nope",
+                what="W",
+                predicted="P",
+            )
+        self.assertIn("Known ids: P1", str(ctx.exception))
+
+        # 4) The identical pending record re-sent in the same session is not double-counted.
+        before = sum(len(p["attempts"]) for p in self.store.query(skill="html-data-report"))
+        dup = self.store.record_attempt(
+            skill="html-data-report",
+            problem_id="P1",
+            root_cause="Value label overlaps the bar",
+            what="Second tweak",
+            predicted="Still fine",
+            model="deepseek-flash",
+            session_id="s-a",
+        )
+        self.assertTrue(dup.get("duplicate"))
+        after = sum(len(p["attempts"]) for p in self.store.query(skill="html-data-report"))
+        self.assertEqual(before, after)
+
+        # 5) The explicit-record token is keyed to the inferred skill, so post_tool_call consumes it.
+        plugin._recent_explicit_records.clear()
+        out = json.loads(
+            plugin._handle_sim_tool(
+                {
+                    "action": "record",
+                    "problem_id": "P1",
+                    "what": "Third tweak",
+                    "predicted": "Fine",
+                },
+                session_id="s-b",
+                model="deepseek-flash",
+            )
+        )
+        self.assertTrue(out["success"])
+        plugin._on_post_tool_call(
+            tool_name="skill_manage",
+            args={"action": "patch", "name": "html-data-report", "old_string": "a", "new_string": "b"},
+            result='{"success": true}',
+            status="ok",
+            session_id="s-b",
+        )
+        self.assertEqual(len(self.store.query(skill="html-data-report")[0]["attempts"]), 3)
+
+    def test_duplicate_record_does_not_queue_second_token(self) -> None:
+        """A deduplicated record must not enqueue a second explicit-record token."""
+        plugin._on_pre_api_request(session_id="s-dup-ok", task_id="t1", model="deepseek-flash", provider="deepseek")
+        payload = {
+            "action": "record",
+            "skill": "dup-tok-skill",
+            "root_cause": "Label clipped",
+            "what": "Increase padding",
+            "predicted": "No clipping",
+        }
+        first = json.loads(plugin._handle_sim_tool(payload, session_id="s-dup-ok", task_id="t1"))
+        second = json.loads(plugin._handle_sim_tool(payload, session_id="s-dup-ok", task_id="t1"))
+        self.assertTrue(first["success"])
+        self.assertTrue(second["success"])
+        self.assertTrue(second.get("duplicate"))
+        self.assertEqual(len(plugin._recent_explicit_records[("s-dup-ok", "dup-tok-skill")]), 1)
+
+        # First skill_manage succeeds and consumes the sole token; the next unrecorded patch auto-captures.
+        plugin._on_post_tool_call(
+            tool_name="skill_manage",
+            args={"action": "patch", "name": "dup-tok-skill", "old_string": "a", "new_string": "b"},
+            result='{"success": true}',
+            status="ok",
+            session_id="s-dup-ok",
+            task_id="t1",
+        )
+        self.assertNotIn(("s-dup-ok", "dup-tok-skill"), plugin._recent_explicit_records)
+        plugin._on_post_tool_call(
+            tool_name="skill_manage",
+            args={"action": "patch", "name": "dup-tok-skill", "old_string": "c", "new_string": "d"},
+            result='{"success": true}',
+            status="ok",
+            session_id="s-dup-ok",
+            task_id="t1",
+        )
+        total = sum(len(p["attempts"]) for p in self.store.query(skill="dup-tok-skill"))
+        self.assertEqual(total, 2)
+
+        # Same check when the following skill_manage FAILS: rolls back the attempt and leaves no stray token.
+        plugin._on_pre_api_request(session_id="s-dup-fail", task_id="t1", model="deepseek-flash", provider="deepseek")
+        fail_payload = {
+            "action": "record",
+            "skill": "dup-fail-skill",
+            "root_cause": "Bad selector",
+            "what": "Fix selector",
+            "predicted": "Matches element",
+        }
+        plugin._handle_sim_tool(fail_payload, session_id="s-dup-fail", task_id="t1")
+        dup_fail = json.loads(plugin._handle_sim_tool(fail_payload, session_id="s-dup-fail", task_id="t1"))
+        self.assertTrue(dup_fail.get("duplicate"))
+        self.assertEqual(len(plugin._recent_explicit_records[("s-dup-fail", "dup-fail-skill")]), 1)
+
+        plugin._on_post_tool_call(
+            tool_name="skill_manage",
+            args={"action": "patch", "name": "dup-fail-skill", "old_string": "miss", "new_string": "x"},
+            result='{"success": false, "error": "old_string not found"}',
+            status="ok",
+            session_id="s-dup-fail",
+            task_id="t1",
+        )
+        self.assertEqual(self.store.query(skill="dup-fail-skill"), [])
+        self.assertNotIn(("s-dup-fail", "dup-fail-skill"), plugin._recent_explicit_records)
+
+        plugin._on_post_tool_call(
+            tool_name="skill_manage",
+            args={"action": "patch", "name": "dup-fail-skill", "old_string": "real", "new_string": "fixed"},
+            result='{"success": true}',
+            status="ok",
+            session_id="s-dup-fail",
+            task_id="t1",
+        )
+        entries = self.store.query(skill="dup-fail-skill")
+        self.assertEqual(sum(len(p["attempts"]) for p in entries), 1)
+        self.assertTrue(entries[0]["attempts"][0]["auto_captured"])
+
+    def test_unknown_problem_id_matched_existing_root_cause_warning_and_merged_dedup(self) -> None:
+        """Missing label-style id matching an existing root_cause warns accurately, including on duplicate."""
+        r1 = self.store.record_attempt(
+            skill="html-data-report",
+            root_cause="Axis label clipped",
+            what="Add margin",
+            predicted="Readable",
+            model="m1",
+            session_id="s-match",
+        )
+        self.assertEqual(r1["problem_id"], "P1")
+
+        # Different label-style id with same root_cause (normalized) matches P1 instead of opening P2.
+        r2 = self.store.record_attempt(
+            skill="html-data-report",
+            problem_id="P-axis-clip",
+            root_cause="  axis label clipped.  ",
+            what="Widen SVG viewBox",
+            predicted="No clip",
+            model="m1",
+            session_id="s-match",
+        )
+        self.assertEqual(r2["problem_id"], "P1")
+        self.assertIn("P-axis-clip", r2["warning"])
+        self.assertIn("matched existing problem P1 by root_cause", r2["warning"])
+        self.assertNotIn("opened", r2["warning"])
+        self.assertEqual(len(self.store.query(skill="html-data-report")), 1)
+
+        # Re-sending the same call returns duplicate=True and preserves the accurate warning.
+        r2_dup = self.store.record_attempt(
+            skill="html-data-report",
+            problem_id="P-axis-clip",
+            root_cause="  axis label clipped.  ",
+            what="Widen SVG viewBox",
+            predicted="No clip",
+            model="m1",
+            session_id="s-match",
+        )
+        self.assertTrue(r2_dup.get("duplicate"))
+        self.assertIn("matched existing problem P1 by root_cause", r2_dup["warning"])
+
+        # Merged root cause also deduplicates cleanly.
+        r3 = self.store.record_attempt(
+            skill="html-data-report",
+            root_cause="Overflow hides bar value",
+            what="Move label outside",
+            predicted="Visible",
+            model="m1",
+            session_id="s-merge",
+        )
+        self.store.merge_problems(r3["problem_id"], "P1")
+        m1 = self.store.record_attempt(
+            skill="html-data-report",
+            root_cause="Overflow hides bar value",
+            what="Double check placement",
+            predicted="Visible",
+            model="m1",
+            session_id="s-m2",
+        )
+        m2 = self.store.record_attempt(
+            skill="html-data-report",
+            root_cause="Overflow hides bar value",
+            what="Double check placement",
+            predicted="Visible",
+            model="m1",
+            session_id="s-m2",
+        )
+        self.assertFalse(m1.get("duplicate", False))
+        self.assertTrue(m2.get("duplicate"))
+
+    def test_multi_skill_problem_requires_explicit_skill_and_schema_hint(self) -> None:
+        """Multi-skill problems refuse to guess skills[0]; schema clarifies P<n> IDs."""
+        desc = plugin._SIM_TOOL_SCHEMA["parameters"]["properties"]["problem_id"]["description"]
+        self.assertIn("P<n>", desc)
+        self.assertIn("action='read'", desc)
+
+        self.store.record_attempt(
+            skill="html-data-report",
+            root_cause="Shared layout bug",
+            what="Initial fix",
+            predicted="Better",
+            model="m1",
+            session_id="s-1",
+        )
+        self.store.record_attempt(
+            skill="ofm-connectors",
+            problem_id="P1",
+            what="Second skill fix",
+            predicted="Better",
+            model="m1",
+            session_id="s-2",
+        )
+        with self.assertRaises(ValueError) as ctx:
+            self.store.record_attempt(
+                problem_id="P1",
+                what="Ambiguous edit",
+                predicted="?",
+                model="m1",
+                session_id="s-3",
+            )
+        msg = str(ctx.exception)
+        self.assertIn("multi-skill", msg)
+        self.assertIn("html-data-report", msg)
+        self.assertIn("ofm-connectors", msg)
+
+        explicit = self.store.record_attempt(
+            skill="ofm-connectors",
+            problem_id="P1",
+            what="Explicit edit",
+            predicted="Works",
+            model="m1",
+            session_id="s-3",
+        )
+        self.assertEqual(explicit["attempt"]["skill"], "ofm-connectors")
+
+    def test_no_false_dedup_for_autocapture_empty_session_or_distinct_root_cause(self) -> None:
+        """auto_captured=True, empty session_id, and distinct root_cause are never falsely deduped."""
+        # 1) auto_captured=True is never deduped against an earlier explicit OR auto-captured attempt.
+        self.store.record_attempt(
+            skill="sk-auto",
+            root_cause="RC",
+            what="Same edit",
+            predicted="P",
+            model="m1",
+            session_id="s-1",
+            auto_captured=False,
+        )
+        a1 = self.store.record_attempt(
+            skill="sk-auto",
+            root_cause="RC",
+            what="Same edit",
+            predicted="P",
+            model="m1",
+            session_id="s-1",
+            auto_captured=True,
+        )
+        a2 = self.store.record_attempt(
+            skill="sk-auto",
+            root_cause="RC",
+            what="Same edit",
+            predicted="P",
+            model="m1",
+            session_id="s-1",
+            auto_captured=True,
+        )
+        self.assertFalse(a1.get("duplicate", False))
+        self.assertFalse(a2.get("duplicate", False))
+        self.assertEqual(len(self.store.query(skill="sk-auto")[0]["attempts"]), 3)
+
+        # 2) Empty session_id is never deduped.
+        e1 = self.store.record_attempt(
+            skill="sk-empty",
+            root_cause="RC",
+            what="Same edit",
+            predicted="P",
+            model="m1",
+            session_id="",
+        )
+        e2 = self.store.record_attempt(
+            skill="sk-empty",
+            root_cause="RC",
+            what="Same edit",
+            predicted="P",
+            model="m1",
+            session_id="",
+        )
+        self.assertFalse(e1.get("duplicate", False))
+        self.assertFalse(e2.get("duplicate", False))
+        self.assertEqual(len(self.store.query(skill="sk-empty")[0]["attempts"]), 2)
+
+        # 3) Explicit problem_id with a distinct root_cause is not falsely deduped.
+        d1 = self.store.record_attempt(
+            skill="sk-rc",
+            root_cause="Cause alpha",
+            what="Tighten rule",
+            predicted="P",
+            model="m1",
+            session_id="s-rc",
+        )
+        d2 = self.store.record_attempt(
+            skill="sk-rc",
+            problem_id=d1["problem_id"],
+            root_cause="Cause beta",
+            what="Tighten rule",
+            predicted="P",
+            model="m1",
+            session_id="s-rc",
+        )
+        self.assertFalse(d2.get("duplicate", False))
+        self.assertEqual(len(self.store.query(skill="sk-rc")[0]["attempts"]), 2)
+
+        # 4) verify_attempt unknown problem_id hints real format and scopes Known ids to skill when given.
+        with self.assertRaises(ValueError) as ctx:
+            self.store.verify_attempt(
+                problem_id="P-missing",
+                observed="missed",
+                skill="sk-rc",
+                manual=True,
+            )
+        self.assertIn("Ids look like P1, P2, ...", str(ctx.exception))
+        self.assertIn(f"Known ids: {d1['problem_id']}.", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -442,7 +442,10 @@ _SIM_TOOL_SCHEMA: dict[str, Any] = {
                 ),
             },
             "skill": {"type": "string", "description": "Skill name (for read/record/verify)."},
-            "problem_id": {"type": "string", "description": "Existing problem ID such as P1 (for read/record/verify)."},
+            "problem_id": {
+                "type": "string",
+                "description": "Existing P<n> ID from action='read' (e.g. P1); omit when opening a new problem with root_cause.",
+            },
             "root_cause": {"type": "string", "description": "Root-cause hypothesis (for record when opening/matching a problem)."},
             "what": {"type": "string", "description": "Concise description of the edit and rationale (for record)."},
             "predicted": {"type": "string", "description": "Expected fix or symptom resolved by this edit (for record)."},
@@ -503,7 +506,10 @@ def _handle_sim_tool(args: Optional[dict[str, Any]], **kwargs: Any) -> str:
                 session_id=session_id,
                 auto_captured=False,
             )
-            _mark_explicit_record(session_id, skill, res["problem_id"], res["attempt"]["idx"])
+            if not res.get("duplicate"):
+                _mark_explicit_record(
+                    session_id, res["attempt"]["skill"], res["problem_id"], res["attempt"]["idx"]
+                )
             return json.dumps({"success": True, **res}, ensure_ascii=False)
 
         if action == "verify":

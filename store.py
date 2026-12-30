@@ -64,6 +64,12 @@ def normalize_root_cause(text: str) -> str:
     return cleaned
 
 
+def _pid_sort_key(pid: str) -> tuple[int, str]:
+    """Sort ``P<n>`` ids numerically; anything else sorts after them alphabetically."""
+    m = _PID_NUM_RE.match(str(pid or ""))
+    return (int(m.group(1)), "") if m else (10**9, str(pid or ""))
+
+
 def _attempt_order_key(att: dict[str, Any]) -> tuple[str, int]:
     """Chronological ordering key for attempts (timestamp, then index as a tie-breaker)."""
     try:
@@ -293,7 +299,7 @@ class SimStore:
     def record_attempt(
         self,
         *,
-        skill: str,
+        skill: str = "",
         what: str,
         predicted: str,
         root_cause: Optional[str] = None,
@@ -305,22 +311,53 @@ class SimStore:
         session_id: str = "",
         auto_captured: bool = False,
     ) -> dict[str, Any]:
-        """Append a new edit attempt under an existing or newly created problem entry."""
+        """Append a new edit attempt under an existing or newly created problem entry.
+
+        Tolerates common agent mistakes: a label-style `problem_id` (e.g. ``P-growbar-labels``)
+        instead of a real ``P<n>`` id, and an omitted `skill` when the resolved problem belongs
+        to a single skill. A missing `problem_id` with a `root_cause` matches an existing problem
+        or opens a new one and reports which happened in ``warning``; without a `root_cause`, the
+        error lists real problem IDs.
+        """
         clean_skill = (skill or "").strip()
-        if not clean_skill:
-            raise ValueError("skill is required")
         clean_what = (what or "").strip()
         if not clean_what:
             raise ValueError("what (edit description and rationale) is required")
         clean_predicted = (predicted or "").strip() or "unspecified"
+        warning: Optional[str] = None
 
         with self._locked():
             state = self._read_unlocked(quarantine_on_corrupt=True)
             prob: Optional[dict[str, Any]] = None
-            if problem_id:
-                prob = self._find_problem(state, problem_id)
+            requested_pid = (problem_id or "").strip()
+            missing_pid = False
+            if requested_pid:
+                prob = self._find_problem(state, requested_pid)
                 if prob is None:
-                    raise ValueError(f"Unknown problem_id: {problem_id}")
+                    if not (root_cause or "").strip():
+                        known = sorted(
+                            {p["id"] for p in state["problems"] if clean_skill and clean_skill in (p.get("skills") or [])}
+                            or {p["id"] for p in state["problems"]},
+                            key=_pid_sort_key,
+                        )
+                        ids_hint = f" Known ids: {', '.join(known[:20])}." if known else ""
+                        raise ValueError(
+                            f"Unknown problem_id: {requested_pid}. Ids look like P1, P2, ... (see action='read')."
+                            f"{ids_hint} Pass root_cause instead of problem_id to open a new problem."
+                        )
+                    missing_pid = True
+            if prob is not None and not clean_skill:
+                skills = list(dict.fromkeys(str(s).strip() for s in (prob.get("skills") or []) if str(s).strip()))
+                if len(skills) == 1:
+                    clean_skill = skills[0]
+                elif len(skills) > 1:
+                    raise ValueError(
+                        f"skill is required for multi-skill problem {prob['id']} (skills: {', '.join(skills)})"
+                    )
+            if not clean_skill:
+                raise ValueError(
+                    "skill is required (the canonical skill name, e.g. 'html-data-report')"
+                )
             if prob is None and root_cause:
                 prob = self._find_by_root_cause(state, root_cause, skill=clean_skill)
             if prob is None:
@@ -338,11 +375,43 @@ class SimStore:
                     "attempts": [],
                 }
                 state["problems"].append(prob)
-            else:
-                if clean_skill not in prob.setdefault("skills", []):
-                    prob["skills"].append(clean_skill)
+                if missing_pid:
+                    warning = f"problem_id {requested_pid!r} not found; opened new problem {pid} instead"
+            elif missing_pid:
+                warning = f"problem_id {requested_pid!r} not found; matched existing problem {prob['id']} by root_cause"
 
             attempts = prob.setdefault("attempts", [])
+            clean_sid = (session_id or "").strip()
+            if not auto_captured and clean_sid and attempts:
+                prev = attempts[-1]
+                new_rc = normalize_root_cause(root_cause or prob.get("root_cause") or "")
+                prob_rcs = {
+                    normalize_root_cause(c)
+                    for c in [prob.get("root_cause", "")] + list(prob.get("merged_root_causes", []))
+                    if c
+                }
+                if (
+                    prev.get("observed") == "pending"
+                    and not prev.get("auto_captured")
+                    and (prev.get("session_id") or "").strip() == clean_sid
+                    and (prev.get("skill") or "") == clean_skill
+                    and (prev.get("what") or "").strip() == clean_what
+                    and (not new_rc or new_rc in prob_rcs)
+                ):
+                    # Same pending record re-sent in the same session (models sometimes emit the
+                    # identical tool_call twice in one turn): return it instead of double-counting.
+                    dup_result: dict[str, Any] = {
+                        "problem_id": prob["id"],
+                        "root_cause": prob["root_cause"],
+                        "attempt": prev,
+                        "duplicate": True,
+                    }
+                    if warning:
+                        dup_result["warning"] = warning
+                    return dup_result
+
+            if clean_skill not in prob.setdefault("skills", []):
+                prob["skills"].append(clean_skill)
             next_idx = max((int(a.get("idx", 0)) for a in attempts), default=0) + 1
             attempt = {
                 "idx": next_idx,
@@ -367,7 +436,10 @@ class SimStore:
             }
             attempts.append(attempt)
             _atomic_write_json(self.store_path, state)
-            return {"problem_id": prob["id"], "root_cause": prob["root_cause"], "attempt": attempt}
+            result = {"problem_id": prob["id"], "root_cause": prob["root_cause"], "attempt": attempt}
+            if warning:
+                result["warning"] = warning
+            return result
 
     def verify_attempt(
         self,
@@ -390,15 +462,23 @@ class SimStore:
 
         with self._locked():
             state = self._read_unlocked(quarantine_on_corrupt=True)
+            clean_skill = (skill or "").strip()
             prob = self._find_problem(state, problem_id)
             if prob is None:
-                raise ValueError(f"Unknown problem_id: {problem_id}")
+                known = sorted(
+                    {p["id"] for p in state["problems"] if clean_skill and clean_skill in (p.get("skills") or [])}
+                    or {p["id"] for p in state["problems"]},
+                    key=_pid_sort_key,
+                )
+                ids_hint = f" Known ids: {', '.join(known[:20])}." if known else ""
+                raise ValueError(
+                    f"Unknown problem_id: {problem_id}. Ids look like P1, P2, ... (see action='read').{ids_hint}"
+                )
             attempts = prob.get("attempts", [])
             if not attempts:
                 raise ValueError(f"Problem {prob['id']} has no attempts")
 
             target: Optional[dict[str, Any]] = None
-            clean_skill = (skill or "").strip()
             if attempt_idx is not None:
                 try:
                     wanted_idx = int(attempt_idx)
