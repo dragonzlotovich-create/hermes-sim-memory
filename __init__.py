@@ -39,7 +39,7 @@ _STATIC_PROMPT_SECTION = """### Self-Improvement Memory (SIM) for Skills
 Before mutating any skill with `skill_manage` (use `tool_call(name="sim_memory", ...)` if deferred behind Tool Search):
 1. Call `sim_memory(action="read", skill="<name>")` to inspect prior root causes, edits, models, and observed outcomes.
 2. Call `sim_memory(action="record", skill="<name>", root_cause="..." or problem_id="P...", what="...", predicted="...")` **BEFORE** calling `skill_manage`.
-3. When a later session reuses a previously patched skill, close the loop with `sim_memory(action="verify", problem_id="P...", observed="fixed|partial|missed|regressed", outcome_notes="<concrete evidence>")`. The session that made the edit cannot mark it fixed.
+3. Once a subsequent session has reused a previously patched skill, close the loop with `sim_memory(action="verify", problem_id="P...", observed="fixed|partial|missed|regressed", outcome_notes="<concrete evidence>")`.
 4. Never repeat an edit that already failed on the same model without new evidence; reassess inherited fixes when switching models."""
 
 _state_lock = threading.Lock()

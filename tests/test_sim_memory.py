@@ -496,7 +496,7 @@ class SimMemoryV2Tests(unittest.TestCase):
         self.assertIsNone(self.store.check_churn_guard("para-skill", current_model="qwen-coder"))
 
     def test_verify_hardening_no_overwrite_no_author_self_verify_and_notes_required(self) -> None:
-        """Non-manual verify rejects already-verified attempts, author self-verify, and empty notes."""
+        """Non-manual verify rejects already-verified attempts and empty notes; author session may verify only with independent reuse."""
         plugin._on_pre_api_request(session_id="s-author", task_id="t1", model="deepseek-flash", provider="deepseek")
         rec = json.loads(
             plugin._handle_sim_tool(
@@ -510,16 +510,6 @@ class SimMemoryV2Tests(unittest.TestCase):
         # Another session reuses the skill.
         plugin._on_pre_api_request(session_id="s-reuser", task_id="t2", model="qwen-coder", provider="qwen")
         plugin._on_skill_lifecycle(action="loaded", skill_name="hard-skill", session_id="s-reuser")
-
-        # Author session STILL cannot self-verify as fixed even though reused_after_patch=True.
-        v_author = json.loads(
-            plugin._handle_sim_tool(
-                {"action": "verify", "problem_id": pid, "observed": "fixed", "outcome_notes": "trust me"},
-                session_id="s-author",
-                task_id="t1",
-            )
-        )
-        self.assertFalse(v_author["success"])
 
         # Reuser without outcome_notes is rejected for fixed.
         v_no_notes = json.loads(
@@ -552,6 +542,59 @@ class SimMemoryV2Tests(unittest.TestCase):
         # Human /sim verify CAN still override.
         out = plugin._handle_slash(f"verify {pid} 1 fixed human override")
         self.assertIn("-> fixed", out)
+
+        # Fresh attempt: an author session WITH independent reuse evidence (reused_session_id !=
+        # author) may verify — a background-review fork shares the parent's session_id, so session
+        # identity alone cannot block it. Without reuse the same call is rejected.
+        rec2 = json.loads(
+            plugin._handle_sim_tool(
+                {"action": "record", "skill": "hard-skill", "root_cause": "Bug 2", "what": "W2", "predicted": "P2"},
+                session_id="s-author",
+                task_id="t1",
+            )
+        )
+        pid2 = rec2["problem_id"]
+        v_no_reuse = json.loads(
+            plugin._handle_sim_tool(
+                {"action": "verify", "problem_id": pid2, "observed": "fixed", "outcome_notes": "self"},
+                session_id="s-author",
+                task_id="t1",
+            )
+        )
+        self.assertFalse(v_no_reuse["success"])
+        plugin._on_skill_lifecycle(action="loaded", skill_name="hard-skill", session_id="s-reuser")
+        v_author = json.loads(
+            plugin._handle_sim_tool(
+                {"action": "verify", "problem_id": pid2, "observed": "fixed", "outcome_notes": "reused in s-reuser"},
+                session_id="s-author",
+                task_id="t1",
+            )
+        )
+        self.assertTrue(v_author["success"])
+
+        # Same-session reuse flag (reused_session_id == author) is still rejected even if flag is set.
+        rec3 = json.loads(
+            plugin._handle_sim_tool(
+                {"action": "record", "skill": "hard-skill", "root_cause": "Bug 3", "what": "W3", "predicted": "P3"},
+                session_id="s-author",
+                task_id="t1",
+            )
+        )
+        pid3 = rec3["problem_id"]
+        raw_state = json.loads(self.store.store_path.read_text(encoding="utf-8"))
+        for p in raw_state["problems"]:
+            if p["id"] == pid3:
+                p["attempts"][0]["reused_after_patch"] = True
+                p["attempts"][0]["reused_session_id"] = "s-author"
+        self.store.store_path.write_text(json.dumps(raw_state), encoding="utf-8")
+        v_same_reuse = json.loads(
+            plugin._handle_sim_tool(
+                {"action": "verify", "problem_id": pid3, "observed": "fixed", "outcome_notes": "fake reuse"},
+                session_id="s-author",
+                task_id="t1",
+            )
+        )
+        self.assertFalse(v_same_reuse["success"])
 
     def test_lifecycle_empty_sid_task_id_fallback_and_curator_ignored(self) -> None:
         """Empty identity fails closed, curator platform is ignored, task_id fallback works."""

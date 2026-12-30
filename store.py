@@ -519,17 +519,20 @@ class SimStore:
                         f"by the agent. To change a recorded outcome, {human_hint}."
                     )
                 if obs in SUCCESS_OUTCOMES:
-                    # Require real reuse in a subsequent session before marking an edit as fixed/partial.
-                    if not target.get("reused_after_patch"):
+                    if not clean_sid:
+                        raise ValueError(
+                            f"Cannot mark {ref} as '{obs}' without a session identity; {human_hint}."
+                        )
+                    # Require independent cross-session reuse before marking an edit as fixed/partial.
+                    # Background-review forks share the parent's session_id (agent/background_review.py),
+                    # so verifying from the authoring session is allowed only when independent reuse
+                    # evidence exists (reused_after_patch=True and reused_session_id != author).
+                    att_sid = (target.get("session_id") or "").strip()
+                    reused_sid = (target.get("reused_session_id") or "").strip()
+                    if not target.get("reused_after_patch") or not reused_sid or (att_sid and reused_sid == att_sid):
                         raise ValueError(
                             f"Cannot mark {ref} as '{obs}' before the patched skill has been reused in a "
                             f"subsequent session. Wait for real reuse or {human_hint}."
-                        )
-                    att_sid = (target.get("session_id") or "").strip()
-                    if not clean_sid or clean_sid == att_sid:
-                        raise ValueError(
-                            f"Cannot mark {ref} as '{obs}' from the session that authored it; "
-                            f"verification must come from a later session that reused the skill, or {human_hint}."
                         )
                     if not (outcome_notes or "").strip():
                         raise ValueError(f"outcome_notes (concrete evidence) is required to mark {ref} as '{obs}'.")
