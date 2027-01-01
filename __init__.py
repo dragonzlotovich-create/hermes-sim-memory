@@ -8,6 +8,7 @@ Brings the SIM pattern from arXiv:2611.18856 into Hermes's skill evolution loop:
 - `post_tool_call` auto-capture fallback (batch-grouped); explicit records whose write never
   landed (failed, blocked, or staged) are rolled back.
 - `on_skill_lifecycle` cross-session reuse tracking to flag attempts ready for verification.
+- `transform_tool_result` verification nudge on `skill_view` when reused pending patches exist.
 - Static system prompt section (cache-friendly, never goes stale mid-session).
 """
 
@@ -28,6 +29,8 @@ _DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 _DEFAULT_MAX_PENDING_UNVERIFIED = 6
 _RECORD_DEDUP_TTL_SECONDS = 120.0
 _MAX_SESSION_CACHE = 512
+_MAX_NUDGE_ITEMS = 5
+_MAX_NUDGE_PREDICTED_CHARS = 120
 # Hermes platforms whose skill loads are maintenance passes, not real reuse of a skill.
 _NON_REUSE_PLATFORMS = frozenset({"curator"})
 
@@ -48,6 +51,8 @@ _model_cache: OrderedDict[tuple[str, str], tuple[str, str, str]] = OrderedDict()
 # (session_id, skill) -> list of (monotonic expiry, problem_id, attempt_idx) tokens,
 # consumed 1-for-1 on post_tool_call so a recorded attempt can be rolled back if its write never lands.
 _recent_explicit_records: dict[tuple[str, str], list[tuple[float, str, int]]] = {}
+# LRU set: (session_id, skill) already nudged via transform_tool_result in this session.
+_nudged_skill_views: OrderedDict[tuple[str, str], None] = OrderedDict()
 # Active runtime config / get_config getter captured at register(ctx)
 _plugin_cfg: dict[str, Any] = {}
 _get_config_fn: Optional[Callable[[str, Any], Any]] = None
@@ -380,6 +385,170 @@ def _on_post_tool_call(
         logger.debug("sim-memory post_tool_call auto-capture failed", exc_info=True)
 
 
+def _has_nudged_skill_view(session_id: str, skill: str) -> bool:
+    key = ((session_id or "").strip(), (skill or "").strip())
+    with _state_lock:
+        if key in _nudged_skill_views:
+            _nudged_skill_views.move_to_end(key)
+            return True
+    return False
+
+
+def _mark_nudged_skill_view(session_id: str, skill: str) -> bool:
+    """Record `(session_id, skill)` as nudged; return False if already present."""
+    key = ((session_id or "").strip(), (skill or "").strip())
+    with _state_lock:
+        if key in _nudged_skill_views:
+            _nudged_skill_views.move_to_end(key)
+            return False
+        _nudged_skill_views[key] = None
+        while len(_nudged_skill_views) > _MAX_SESSION_CACHE:
+            _nudged_skill_views.popitem(last=False)
+        return True
+
+
+def _collect_reused_pending(state: Mapping[str, Any], skill: str) -> list[tuple[str, int, str]]:
+    """Collect `(problem_id, idx, predicted)` for independently reused pending attempts, oldest first."""
+    matches: list[tuple[str, int, str, str]] = []
+    problems = state.get("problems", [])
+    if not isinstance(problems, list):
+        return []
+    for prob in problems:
+        if not isinstance(prob, Mapping):
+            continue
+        pid = str(prob.get("id") or "")
+        attempts = prob.get("attempts", [])
+        if not isinstance(attempts, list):
+            continue
+        for att in attempts:
+            if not isinstance(att, Mapping):
+                continue
+            if att.get("skill") != skill or att.get("observed") != "pending":
+                continue
+            if not att.get("reused_after_patch"):
+                continue
+            reused_sid = str(att.get("reused_session_id") or "").strip()
+            if not reused_sid:
+                continue
+            att_sid = str(att.get("session_id") or "").strip()
+            if att_sid and reused_sid == att_sid:
+                continue
+            try:
+                idx = int(att.get("idx", 0))
+            except (TypeError, ValueError):
+                idx = 0
+            ts = str(att.get("ts") or "")
+            predicted = str(att.get("predicted") or "")
+            matches.append((ts, idx, pid, predicted))
+    matches.sort(key=lambda item: (item[0], item[1]))
+    return [(pid, idx, predicted) for _ts, idx, pid, predicted in matches]
+
+
+def _format_sim_nudge(skill: str, items: list[tuple[str, int, str]], *, total: int) -> str:
+    cap_note = f" (showing {len(items)} most recent)" if total > len(items) else ""
+    header = (
+        f"[SIM] Skill '{skill}' has {total} reused pending patch(es) ready for verification{cap_note}. "
+        f"After exercising this skill, close the loop with "
+        f"sim_memory(action='verify', problem_id='P...', attempt_idx=..., "
+        f"observed='fixed|partial|missed|regressed', outcome_notes='<concrete evidence>'):"
+    )
+    lines = [header]
+    for pid, idx, predicted in items:
+        compact = " ".join(predicted.split())
+        if len(compact) > _MAX_NUDGE_PREDICTED_CHARS:
+            compact = compact[: _MAX_NUDGE_PREDICTED_CHARS - 3].rstrip() + "..."
+        lines.append(f"  - {pid}#{idx}: {compact}")
+    return "\n".join(lines)
+
+
+def _on_transform_tool_result(
+    tool_name: str = "",
+    args: Optional[Mapping[str, Any]] = None,
+    result: Any = None,
+    status: str = "",
+    error_type: Optional[str] = None,
+    session_id: str = "",
+    task_id: str = "",
+    **_: Any,
+) -> Optional[str]:
+    """Append a compact [SIM] verification nudge to `skill_view` results with reused pending patches."""
+    if tool_name != "skill_view":
+        return None
+    try:
+        if not isinstance(args, Mapping):
+            return None
+        raw_fp = args.get("file_path")
+        if raw_fp is not None and (not isinstance(raw_fp, str) or raw_fp.strip()):
+            return None
+        if not isinstance(result, str):
+            return None
+        stripped = result.strip()
+        if not stripped:
+            return None
+        if error_type or (status and str(status).strip().lower() not in {"ok", "success"}):
+            return None
+
+        clean_sid = (session_id or "").strip()
+        clean_tid = (task_id or "").strip()
+        sid = clean_sid or clean_tid
+        if not sid:
+            return None
+        platform = _lookup_platform(clean_sid, clean_tid) or (
+            _lookup_platform(sid, "") if not clean_sid else ""
+        )
+        if platform in _NON_REUSE_PLATFORMS:
+            return None
+
+        parsed = _parse_tool_result(stripped)
+        if stripped.startswith("{") and parsed is None:
+            return None
+        if parsed is not None:
+            if parsed.get("success") is False or (parsed.get("error") and parsed.get("success") is not True):
+                return None
+            if (
+                parsed.get("dedup") is True
+                or parsed.get("status") == "unchanged"
+                or parsed.get("content_returned") is False
+                or parsed.get("file")
+            ):
+                return None
+            parsed_name = parsed.get("name")
+            arg_name = args.get("name")
+            raw_name = (
+                parsed_name.strip()
+                if isinstance(parsed_name, str) and parsed_name.strip()
+                else (arg_name.strip() if isinstance(arg_name, str) else "")
+            )
+        else:
+            arg_name = args.get("name")
+            raw_name = arg_name.strip() if isinstance(arg_name, str) else ""
+
+        skill = _canonical_skill_name(raw_name)
+        if not skill or _has_nudged_skill_view(sid, skill):
+            return None
+
+        state = _get_store().load()
+        eligible = _collect_reused_pending(state, skill)
+        if not eligible:
+            return None
+        if not _mark_nudged_skill_view(sid, skill):
+            return None
+
+        shown = eligible[-_MAX_NUDGE_ITEMS:]
+        nudge = _format_sim_nudge(skill, shown, total=len(eligible))
+        if parsed is not None:
+            updated = dict(parsed)
+            if isinstance(updated.get("content"), str):
+                updated["content"] = f"{updated['content']}\n\n{nudge}" if updated["content"] else nudge
+            else:
+                updated["sim_nudge"] = nudge
+            return json.dumps(updated, ensure_ascii=False)
+        return f"{result}\n\n{nudge}"
+    except Exception:
+        logger.debug("sim-memory transform_tool_result failed", exc_info=True)
+        return None
+
+
 def _on_skill_lifecycle(
     action: str = "",
     skill_name: str = "",
@@ -415,6 +584,8 @@ def _on_session_finalize(session_id: str = "", **_: Any) -> None:
             _model_cache.pop(key, None)
         for key in [k for k in _recent_explicit_records if k[0] == clean_sid]:
             _recent_explicit_records.pop(key, None)
+        for key in [k for k in _nudged_skill_views if k[0] == clean_sid]:
+            _nudged_skill_views.pop(key, None)
 
 
 # --- Tool (`sim_memory`) -----------------------------------------------------
@@ -701,5 +872,6 @@ def register(ctx: Any) -> None:
     ctx.register_hook("pre_api_request", _on_pre_api_request)
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
     ctx.register_hook("post_tool_call", _on_post_tool_call)
+    ctx.register_hook("transform_tool_result", _on_transform_tool_result)
     ctx.register_hook("on_skill_lifecycle", _on_skill_lifecycle)
     ctx.register_hook("on_session_finalize", _on_session_finalize)

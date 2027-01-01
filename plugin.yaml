@@ -1,5 +1,5 @@
 name: sim-memory
-version: 0.2.3
+version: 0.2.4
 description: Self-Improvement Memory (SIM) for Hermes skills — tracks root causes, edits, models, predicted/observed outcomes, and blocks blind patch loops.
 provides_tools:
   - sim_memory
@@ -7,5 +7,6 @@ provides_hooks:
   - pre_api_request
   - pre_tool_call
   - post_tool_call
+  - transform_tool_result
   - on_skill_lifecycle
   - on_session_finalize

@@ -1,4 +1,4 @@
-"""Unit and regression tests for the sim-memory Hermes plugin (v0.2.2)."""
+"""Unit and regression tests for the sim-memory Hermes plugin (v0.2.4)."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ class SimMemoryV2Tests(unittest.TestCase):
         with plugin._state_lock:
             plugin._model_cache.clear()
             plugin._recent_explicit_records.clear()
+            plugin._nudged_skill_views.clear()
         self.store = store_mod.SimStore(base_dir=self.tmp_path)
 
     def tearDown(self) -> None:
@@ -1048,6 +1049,351 @@ class SimMemoryV2Tests(unittest.TestCase):
             )
         self.assertIn("Ids look like P1, P2, ...", str(ctx.exception))
         self.assertIn(f"Known ids: {d1['problem_id']}.", str(ctx.exception))
+
+    def test_transform_tool_result_nudges_json_and_plain_after_lifecycle_reuse(self) -> None:
+        """skill_view injects [SIM] nudge into JSON content (preserving valid JSON) and plain text."""
+        rec = self.store.record_attempt(
+            skill="html-data-report",
+            root_cause="Legend overlaps chart",
+            what="Reserve bottom padding",
+            predicted="Legend renders cleanly below bars",
+            model="m1",
+            session_id="sess-author",
+        )
+        pid = rec["problem_id"]
+
+        # Same-session skill_view: on_skill_lifecycle does not mark reuse -> transform returns None
+        # and does not consume the per-session dedup slot.
+        plugin._on_skill_lifecycle(action="loaded", skill_name="html-data-report", session_id="sess-author", task_id="t1")
+        raw_json = json.dumps(
+            {
+                "success": True,
+                "name": "html-data-report",
+                "content": "# Skill body — unicode check ✓",
+                "linked_files": {"references": ["references/layout.md"]},
+            },
+            ensure_ascii=False,
+        )
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view",
+                args={"name": "category/html-data-report"},
+                result=raw_json,
+                status="ok",
+                session_id="sess-author",
+                task_id="t1",
+            )
+        )
+
+        # Cross-session skill_view: bump_use -> on_skill_lifecycle("loaded") runs BEFORE transform_tool_result.
+        plugin._on_skill_lifecycle(action="loaded", skill_name="html-data-report", session_id="sess-user", task_id="t2")
+        transformed = plugin._on_transform_tool_result(
+            tool_name="skill_view",
+            args={"name": "category/html-data-report"},
+            result=raw_json,
+            status="ok",
+            session_id="sess-user",
+            task_id="t2",
+        )
+        self.assertIsInstance(transformed, str)
+        parsed = json.loads(transformed)
+        self.assertTrue(parsed["success"])
+        self.assertEqual(parsed["name"], "html-data-report")
+        self.assertEqual(parsed["linked_files"], {"references": ["references/layout.md"]})
+        self.assertIn("# Skill body — unicode check ✓", parsed["content"])
+        self.assertIn("[SIM] Skill 'html-data-report' has 1 reused pending patch(es)", parsed["content"])
+        self.assertIn(f"{pid}#1: Legend renders cleanly below bars", parsed["content"])
+
+        # Second skill_view for same (session, skill) is deduped -> returns None.
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view",
+                args={"name": "html-data-report"},
+                result=raw_json,
+                status="ok",
+                session_id="sess-user",
+                task_id="t2",
+            )
+        )
+
+        # Another skill in the same session still gets its own nudge.
+        rec2 = self.store.record_attempt(
+            skill="other-skill",
+            root_cause="Missing flag",
+            what="Add --json",
+            predicted="Outputs valid JSON",
+            model="m1",
+            session_id="sess-author",
+        )
+        plugin._on_skill_lifecycle(action="loaded", skill_name="other-skill", session_id="sess-user", task_id="t2")
+        other_out = plugin._on_transform_tool_result(
+            tool_name="skill_view",
+            args={"name": "other-skill"},
+            result=json.dumps({"success": True, "name": "other-skill", "content": "# Other"}),
+            status="ok",
+            session_id="sess-user",
+            task_id="t2",
+        )
+        self.assertIsInstance(other_out, str)
+        self.assertIn(f"{rec2['problem_id']}#1: Outputs valid JSON", json.loads(other_out)["content"])
+
+        # on_session_finalize clears the dedup cache so a fresh open of that session can nudge again (plain text path).
+        plugin._on_session_finalize(session_id="sess-user")
+        plain = plugin._on_transform_tool_result(
+            tool_name="skill_view",
+            args={"name": "category/html-data-report"},
+            result="# Plain text skill content",
+            status="ok",
+            session_id="sess-user",
+            task_id="t2",
+        )
+        self.assertIsInstance(plain, str)
+        self.assertTrue(plain.startswith("# Plain text skill content\n\n[SIM]"))
+        self.assertIn(f"{pid}#1: Legend renders cleanly below bars", plain)
+
+    def test_transform_tool_result_filters_non_targets_and_dedup_stubs(self) -> None:
+        """No nudge on non-skill_view, file_path sub-reads, dedup stubs, curator, errors, empty sid, or unverified reuse."""
+        self.store.record_attempt(
+            skill="ofm-connectors",
+            root_cause="Timeout too short",
+            what="Raise timeout",
+            predicted="No spurious timeout",
+            model="m1",
+            session_id="sess-author",
+        )
+        plugin._on_skill_lifecycle(action="loaded", skill_name="ofm-connectors", session_id="sess-reuse", task_id="t1")
+        ok_json = json.dumps({"success": True, "name": "ofm-connectors", "content": "# Body"})
+
+        # Non-skill_view tool
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="read_file", args={"name": "ofm-connectors"}, result=ok_json, session_id="sess-1"
+            )
+        )
+        # file_path sub-read (does not burn dedup slot for sess-1)
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view",
+                args={"name": "ofm-connectors", "file_path": "references/api.md"},
+                result=ok_json,
+                session_id="sess-1",
+            )
+        )
+        # Linked-file response payload carrying "file"
+        linked_json = json.dumps(
+            {"success": True, "name": "ofm-connectors", "file": "references/api.md", "content": "# Ref"}
+        )
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view", args={"name": "ofm-connectors"}, result=linked_json, session_id="sess-1"
+            )
+        )
+        # Repeat-view dedup stub from tools/skills_tool_dedup.py (does not burn dedup slot)
+        dedup_stub = json.dumps(
+            {
+                "success": True,
+                "status": "unchanged",
+                "name": "ofm-connectors",
+                "file": "SKILL.md",
+                "dedup": True,
+                "content_returned": False,
+                "message": "Skill content unchanged since it was loaded earlier",
+            }
+        )
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view", args={"name": "ofm-connectors"}, result=dedup_stub, session_id="sess-1"
+            )
+        )
+        # Curator platform (both explicit session_id and task_id-only fallback)
+        plugin._on_pre_api_request(session_id="sess-cur", task_id="tc", model="m1", platform="curator")
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view",
+                args={"name": "ofm-connectors"},
+                result=ok_json,
+                session_id="sess-cur",
+                task_id="tc",
+            )
+        )
+        plugin._on_pre_api_request(session_id="", task_id="tc-only", model="m1", platform="curator")
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view",
+                args={"name": "ofm-connectors"},
+                result=ok_json,
+                session_id="",
+                task_id="tc-only",
+            )
+        )
+        # Error JSON results, malformed JSON, error status, and error_type
+        for bad_res in (
+            json.dumps({"success": False, "error": "Skill not found"}),
+            json.dumps({"error": "Blocked by policy"}),
+            '{"success": true, "content": "truncated',
+            "",
+            "   ",
+        ):
+            self.assertIsNone(
+                plugin._on_transform_tool_result(
+                    tool_name="skill_view", args={"name": "ofm-connectors"}, result=bad_res, session_id="sess-1"
+                )
+            )
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view", args={"name": "ofm-connectors"}, result=ok_json, status="error", session_id="sess-1"
+            )
+        )
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view",
+                args={"name": "ofm-connectors"},
+                result=ok_json,
+                error_type="tool_error",
+                session_id="sess-1",
+            )
+        )
+        # Empty session_id and task_id
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view", args={"name": "ofm-connectors"}, result=ok_json, session_id="", task_id=""
+            )
+        )
+        # Skill with no reused_pending attempts
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view",
+                args={"name": "clean-skill"},
+                result=json.dumps({"success": True, "name": "clean-skill", "content": "# Clean"}),
+                session_id="sess-1",
+            )
+        )
+        # None of the filtered calls above consumed sess-1's dedup slot -> real main view now nudges!
+        real_out = plugin._on_transform_tool_result(
+            tool_name="skill_view",
+            args={"name": "ofm-connectors", "file_path": None},
+            result=ok_json,
+            status="ok",
+            session_id="sess-1",
+        )
+        self.assertIsInstance(real_out, str)
+        self.assertIn("[SIM]", json.loads(real_out)["content"])
+
+        # Legacy/forged state with reused_after_patch=True but missing or same-author reused_session_id is ignored.
+        state = self.store.load()
+        state["problems"].append(
+            {
+                "id": "P99",
+                "root_cause": "Forged",
+                "skills": ["forged-skill"],
+                "attempts": [
+                    {
+                        "idx": 1,
+                        "ts": "2027-01-01T00:00:00+00:00",
+                        "skill": "forged-skill",
+                        "session_id": "s-same",
+                        "reused_after_patch": True,
+                        "reused_session_id": "s-same",
+                        "observed": "pending",
+                        "predicted": "Should not appear",
+                    },
+                    {
+                        "idx": 2,
+                        "ts": "2027-01-01T00:00:01+00:00",
+                        "skill": "forged-skill",
+                        "session_id": "s-same",
+                        "reused_after_patch": True,
+                        "reused_session_id": "",
+                        "observed": "pending",
+                        "predicted": "Should not appear either",
+                    },
+                ],
+            }
+        )
+        store_mod._atomic_write_json(self.store.store_path, state)
+        self.assertIsNone(
+            plugin._on_transform_tool_result(
+                tool_name="skill_view",
+                args={"name": "forged-skill"},
+                result=json.dumps({"success": True, "name": "forged-skill", "content": "# Forged"}),
+                session_id="sess-2",
+            )
+        )
+
+    def test_transform_tool_result_caps_at_five_truncates_and_fails_open(self) -> None:
+        """At most 5 most recent reused_pending items are shown (capped at 120 chars), task_id fallback & fail-open work."""
+        long_pred = "X" * 200
+        for i in range(1, 8):
+            self.store.record_attempt(
+                skill="busy-skill",
+                root_cause=f"Cause {i}",
+                what=f"Fix {i}",
+                predicted=f"Pred-{i}\n  " + long_pred,
+                model="m1",
+                session_id=f"sess-author-{i}",
+            )
+        plugin._on_skill_lifecycle(action="loaded", skill_name="busy-skill", session_id="", task_id="task-verifier")
+
+        raw = json.dumps({"success": True, "name": "busy-skill", "content": "# Busy"})
+        out = plugin._on_transform_tool_result(
+            tool_name="skill_view",
+            args={"name": "busy-skill"},
+            result=raw,
+            status="ok",
+            session_id="",
+            task_id="task-verifier",
+        )
+        self.assertIsInstance(out, str)
+        content = json.loads(out)["content"]
+        self.assertIn("7 reused pending patch(es) ready for verification (showing 5 most recent)", content)
+        self.assertNotIn("P1#1:", content)
+        self.assertNotIn("P2#1:", content)
+        for i in range(3, 8):
+            self.assertIn(f"P{i}#1: Pred-{i} ", content)
+        bullet_lines = [ln for ln in content.splitlines() if ln.strip().startswith("- P")]
+        self.assertEqual(len(bullet_lines), 5)
+        for ln in bullet_lines:
+            pred_part = ln.split(": ", 1)[1]
+            self.assertLessEqual(len(pred_part), 120)
+            self.assertTrue(pred_part.endswith("..."))
+
+        # Fail-open if store.load() raises an unexpected exception.
+        orig_get_store = plugin._get_store
+        try:
+            def _boom():
+                raise OSError("simulated disk error")
+
+            plugin._get_store = _boom
+            self.assertIsNone(
+                plugin._on_transform_tool_result(
+                    tool_name="skill_view",
+                    args={"name": "busy-skill"},
+                    result=raw,
+                    status="ok",
+                    session_id="sess-fresh",
+                )
+            )
+        finally:
+            plugin._get_store = orig_get_store
+
+        # register(ctx) wires transform_tool_result alongside all existing hooks.
+        hooks: dict[str, object] = {}
+
+        class _DummyCtx:
+            def register_tool(self, **_kw):
+                pass
+
+            def register_command(self, *_a, **_kw):
+                pass
+
+            def register_system_prompt_section(self, *_a, **_kw):
+                pass
+
+            def register_hook(self, name, cb):
+                hooks[name] = cb
+
+        plugin.register(_DummyCtx())
+        self.assertIs(hooks.get("transform_tool_result"), plugin._on_transform_tool_result)
 
 
 if __name__ == "__main__":
